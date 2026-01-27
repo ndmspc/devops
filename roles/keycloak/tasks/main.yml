@@ -1,0 +1,30 @@
+---
+
+- name: "Create keycloak temp dir if needed"
+  tags:
+    - install
+    - delete
+  ansible.builtin.file:
+    path: "{{ keycloak_tmp_dir }}"
+    state: directory
+    mode: "755"
+
+- name: "Generating keycloak config file"
+  tags:
+    - install
+    - delete
+  ansible.builtin.template:
+    src: keycloak.yaml.j2
+    dest: "{{ keycloak_config_path }}"
+    mode: "0644"
+
+- name: "Install keycloak from image {{ keycloak_image }}"
+  tags:
+    - install
+  kubernetes.core.k8s:
+    state: present
+    src: "{{ keycloak_config_path }}"
+    wait: true
+    wait_sleep: 1
+    wait_timeout: 360
+    kubeconfig: "{{ kubeconfig }}"

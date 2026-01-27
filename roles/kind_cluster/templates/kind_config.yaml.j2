@@ -1,0 +1,62 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: {{ cluster_name }}
+networking:
+  # WARNING: It is _strongly_ recommended that you keep this the default
+  # (127.0.0.1) for security reasons. However it is possible to change this.
+  apiServerAddress: "{{ kind_cluster_apiServerAddress }}"
+  apiServerPort: 6443
+{% if with_ingress|bool == true %}
+  ipFamily: ipv4
+{% endif %}
+{% if with_registry|bool == true %}
+containerdConfigPatches:
+- |-
+  [plugins."io.containerd.grpc.v1.cri".registry]
+    config_path = "/etc/containerd/certs.d"
+{% endif %}
+
+nodes:
+- role: control-plane
+  kubeadmConfigPatches:
+  - |
+    kind: ClusterConfiguration
+    apiVersion: kubeadm.k8s.io/v1beta3
+    apiServer:
+      extraArgs:
+        "v": "4"
+# patch for v1beta4 (future)
+  - |
+    kind: ClusterConfiguration
+    apiVersion: kubeadm.k8s.io/v1beta4
+    apiServer:
+      extraArgs:
+        - name: "v"
+          value: "4"
+  - |
+    kind: InitConfiguration
+    nodeRegistration:
+      kubeletExtraArgs:
+        node-labels: "ingress-ready=true"
+  extraPortMappings:
+  - containerPort: 80
+    hostPort: 8008
+    protocol: TCP
+  - containerPort: 443
+    hostPort: 8443
+    protocol: TCP
+  - containerPort: 5678
+    hostPort: 5678
+    protocol: TCP
+#  - containerPort: 8080
+#    hostPort: 8081
+#    protocol: TCP
+# knative kourier port
+  - containerPort: 31080
+    listenAddress: 0.0.0.0
+    hostPort: 31080
+{% if extraMountHostPath is defined and extraMountHostPath | length >0 and extraMountContainerPath is defined and extraMountContainerPath | length > 0 %}
+  extraMounts:
+  - hostPath: {{ extraMountHostPath }}
+    containerPath: {{ extraMountContainerPath }}
+{% endif %}
