@@ -54,7 +54,7 @@ nodes:
 # knative kourier port
   - containerPort: 31080
     listenAddress: 0.0.0.0
-    hostPort: 31080
+    hostPort: 8009
 {% if extraMountHostPath is defined and extraMountHostPath | length >0 and extraMountContainerPath is defined and extraMountContainerPath | length > 0 %}
   extraMounts:
   - hostPath: {{ extraMountHostPath }}
