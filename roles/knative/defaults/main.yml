@@ -1,16 +1,16 @@
 ---
-my_work_dir: "{{ ansible_env.HOME }}/.ndmspc/env"
+my_work_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
 my_bin_dir: "{{ my_work_dir }}/bin"
 my_cluster_wk_dir: "{{ my_work_dir }}/{{ with_cluster }}"
 kubectl_binary: "kubectl"
-kubeconfig: "{{ ansible_env.HOME }}/.kube/config"
+kubeconfig: "{{ ansible_facts['env']['HOME'] }}/.kube/config"
 knative_binary: "kn"
 with_knative_quickstart: false
 knative_channel: "in-memory"
 # knative_channel: "kafka"
-knative_serving_version: v1.16.0
-knative_eventing_version: v1.16.3
-knative_eventing_extension_version: v1.16.1
+knative_serving_version: v1.23.0
+knative_eventing_version: v1.23.0
+knative_eventing_extension_version: v1.23.0
 knative_serving_crds_path: "{{ my_cluster_wk_dir }}/knative-serving-crds.yaml"
 knative_serving_core_path: "{{ my_cluster_wk_dir }}/knative-serving-core.yaml"
 knative_kourier_path: "{{ my_cluster_wk_dir }}/knative-kourier.yaml"

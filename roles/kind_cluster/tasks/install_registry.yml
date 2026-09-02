@@ -31,18 +31,18 @@
 
     - name: "Add IPv4 if exists"
       ansible.builtin.set_fact:
-        kc_subject_alt_name_values: "{{ kc_subject_alt_name_values | default([]) + [ansible_default_ipv4.address + '.sslip.io'] }}"
-      when: ansible_default_ipv4.address is defined and ansible_default_ipv4.address | length > 0
+        kc_subject_alt_name_values: "{{ kc_subject_alt_name_values | default([]) + [ansible_facts['default_ipv4']['address'] + '.sslip.io'] }}"
+      when: ansible_facts['default_ipv4']['address'] is defined and ansible_facts['default_ipv4']['address'] | length > 0
 
     - name: "Add IPv4 base single level DNS if IPv4 exists"
       ansible.builtin.set_fact:
-        kc_subject_alt_name_values: "{{ kc_subject_alt_name_values | default([]) + [ansible_default_ipv4.address | replace('.', '-') + '.sslip.io'] }}"
-      when: ansible_default_ipv4.address is defined and ansible_default_ipv4.address | length > 0
+        kc_subject_alt_name_values: "{{ kc_subject_alt_name_values | default([]) + [ansible_facts['default_ipv4']['address'] | replace('.', '-') + '.sslip.io'] }}"
+      when: ansible_facts['default_ipv4']['address'] is defined and ansible_facts['default_ipv4']['address'] | length > 0
 
     - name: "Add IPv6 if exists"
       ansible.builtin.set_fact:
-        kc_subject_alt_name_values: "{{ kc_subject_alt_name_values | default([]) + [ansible_default_ipv6.address | replace(':', '-') + '.sslip.io'] }}"
-      when: ansible_default_ipv6.address is defined and ansible_default_ipv6.address | length > 0
+        kc_subject_alt_name_values: "{{ kc_subject_alt_name_values | default([]) + [ansible_facts['default_ipv6']['address'] | replace(':', '-') + '.sslip.io'] }}"
+      when: ansible_facts['default_ipv6']['address'] is defined and ansible_facts['default_ipv6']['address'] | length > 0
 
     - name: "Prepend 'DNS:'"
       ansible.builtin.set_fact:
@@ -81,7 +81,7 @@
       changed_when: true
       # when: ansible_facts['user_uid'] == "0" or container_tool == "docker"
 
-    - name: "Ensure that the {{ continer_home_path ~ exists }}"
+    - name: "Ensure that {{ container_custom_registries_path }} exists"
       ansible.builtin.file:
         state: directory
         path: "{{ container_custom_registries_path }}"
