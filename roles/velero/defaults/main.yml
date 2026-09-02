@@ -1,5 +1,5 @@
 ---
-my_work_dir: "{{ ansible_env.HOME }}/.ndmspc/env"
+my_work_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
 velero_binary: "velero"
 velero_plugin_for_aws_version: "v1.11.0"
 velero_provider: "aws"

@@ -1,5 +1,5 @@
 ---
-my_work_dir: "{{ ansible_env.HOME }}/.ndmspc/env"
+my_work_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
 my_bin_dir: "{{ my_work_dir }}/bin"
 ikc_tmp_dir: "{{ my_work_dir }}/kind"
 kind_config_map_registry_path: "{{ ikc_tmp_dir }}/kind_config_map_registry.yaml"
@@ -12,4 +12,4 @@ tekton_pipeline_version: v0.64.0
 tekton_triggers_version: v0.29.1
 tekton_dashboard_version: v0.51.0
 tekton_validate_certs: true
-kubeconfig: "{{ ansible_env.HOME }}/.kube/config"
+kubeconfig: "{{ ansible_facts['env']['HOME'] }}/.kube/config"

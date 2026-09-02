@@ -15,24 +15,9 @@ containerdConfigPatches:
   [plugins."io.containerd.grpc.v1.cri".registry]
     config_path = "/etc/containerd/certs.d"
 {% endif %}
-
 nodes:
 - role: control-plane
   kubeadmConfigPatches:
-  - |
-    kind: ClusterConfiguration
-    apiVersion: kubeadm.k8s.io/v1beta3
-    apiServer:
-      extraArgs:
-        "v": "4"
-# patch for v1beta4 (future)
-  - |
-    kind: ClusterConfiguration
-    apiVersion: kubeadm.k8s.io/v1beta4
-    apiServer:
-      extraArgs:
-        - name: "v"
-          value: "4"
   - |
     kind: InitConfiguration
     nodeRegistration:

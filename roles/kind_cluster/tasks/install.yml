@@ -19,7 +19,7 @@
             name: "kubeconfig"
             namespace: "default"
           data:
-            kubeconfig: "{{ lookup('file', ansible_env.HOME + '/.kube/config') | b64encode }}"
+            kubeconfig: "{{ lookup('file', ansible_facts['env']['HOME'] + '/.kube/config') | b64encode }}"
       tags:
         - install
 

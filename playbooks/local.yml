@@ -3,7 +3,7 @@
   hosts: all
   gather_facts: true
   vars:
-    my_work_dir: "{{ ansible_env.HOME }}/.ndmspc/env"
+    my_work_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ndmspc/env"
     my_bin_dir: "{{ my_work_dir }}/bin"
     registry_cert_dir: "{{ my_work_dir }}/certs"
     with_prerequisites: false
@@ -16,7 +16,7 @@
   environment:
     # User has to do 'export SSL_CERT_DIR=$HOME/.ndmspc/env/certs' when running in rootless mode
     SSL_CERT_DIR: "{{ registry_cert_dir }}"
-    PATH: "{{ my_bin_dir }}:{{ ansible_env.PATH }}"
+    PATH: "{{ my_bin_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
 
   tasks:
     - name: "Running local"
