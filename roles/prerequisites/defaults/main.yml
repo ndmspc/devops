@@ -1,9 +1,9 @@
 ---
-my_bin_dir: "{{ my_work_dir }}/bin"
-my_retries: 3
-my_delay: 15
-my_os: "linux"
-my_arch: "amd64"
+ndmspc_bin_dir: "{{ ndmspc_env_dir }}/bin"
+ndmspc_retries: 3
+ndmspc_delay: 15
+ndmspc_os: "linux"
+ndmspc_arch: "amd64"
 container_tool: docker
 prerequisite_list:
   - "kind"

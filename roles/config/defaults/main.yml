@@ -1,0 +1,60 @@
+---
+# Config snapshot written at the start of each run: contains only the
+# variables overridden via -e (diffed against the curated defaults below), so
+# it is a ready extra-vars file for later runs (-e @config_file). Default
+# location is the directory where ansible-playbook was executed (the PWD the
+# command was launched from - relative paths would otherwise resolve against
+# the playbook directory); the file name carries the run date and time.
+# Override with -e config_file=/path/to/config.yml; set to "" to disable.
+config_file: "{{ lookup('env', 'PWD') | default('.', true) }}/config-{{ ansible_facts.get('date_time', {}).get('date', 'snapshot') }}-{{ ansible_facts.get('date_time', {}).get('hour', '00') }}{{ ansible_facts.get('date_time', {}).get('minute', '00') }}{{ ansible_facts.get('date_time', {}).get('second', '00') }}.yaml"
+# Curated tunables exported to config_file - only keys whose value differs
+# from their default are written (i.e. what you overrode with -e). The
+# defaults mirror local.yml / role defaults: keep this in sync when adding
+# variables or changing defaults. Add keys here to export more.
+config_export_keys:
+  - with_cluster
+  - with_knative
+  - with_ndmspc
+  - container_tool
+  - knative_ingress
+  - knative_eventing_enabled
+  - ndmspc_domain
+  - with_https
+  - istio_gateway_cert_issuer
+  - certmanager_email
+  - ndmspc_image
+  - ndmspc_log_level
+  - ndmspc_vite_api_servers
+  - ndmspc_domain
+  - ndmspc_external_port
+  - ndmspc_min_scale
+  - ndmspc_max_scale
+  - ndmspc_disable_http2
+  - ndmspc_ws_enabled
+  - ndmspc_ws_min_scale
+  - ndmspc_ws_max_scale
+  - ndmspc_ws_container_concurrency
+  - ndmspc_web_container_concurrency
+config_export_defaults:
+  with_cluster: ""
+  with_knative: false
+  with_ndmspc: false
+  container_tool: "docker"
+  knative_ingress: "{{ 'istio' if with_cluster == 'cern' else 'kourier' }}"
+  knative_eventing_enabled: false
+  ndmspc_domain: "{% if with_cluster is defined and (with_cluster == 'kind' or with_cluster == 'minikube') %}ndmspc.{{ with_cluster_ip | default('127.0.0.1') }}.sslip.io{% else %}{% endif %}"
+  with_https: "{{ with_cluster == 'cern' }}"
+  istio_gateway_cert_issuer: "letsencrypt-staging"
+  certmanager_email: ""
+  ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:v1.4.0-rc5"
+  ndmspc_log_level: "DEBUG"
+  ndmspc_vite_api_servers: "Prod|{{ ndmspc_external_url }}/api,Devel|http://localhost:8080/api"
+  ndmspc_external_port: "8009"
+  ndmspc_min_scale: "1"
+  ndmspc_max_scale: "10"
+  ndmspc_disable_http2: "{{ (knative_ingress | default('kourier')) == 'kourier' }}"
+  ndmspc_ws_enabled: "{{ (knative_ingress | default('kourier')) == 'istio' }}"
+  ndmspc_ws_min_scale: "0"
+  ndmspc_ws_max_scale: "10"
+  ndmspc_ws_container_concurrency: "1"
+  ndmspc_web_container_concurrency: "100"

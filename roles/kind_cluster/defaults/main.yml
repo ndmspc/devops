@@ -1,9 +1,9 @@
 ---
-my_work_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
-my_cluster_wk_dir: "{{ my_work_dir }}/{{ with_cluster }}"
-my_bin_dir: "{{ my_work_dir }}/bin"
-my_retries: 3
-my_delay: 15
+ndmspc_env_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
+ndmspc_cluster_dir: "{{ ndmspc_env_dir }}/{{ with_cluster }}"
+ndmspc_bin_dir: "{{ ndmspc_env_dir }}/bin"
+ndmspc_retries: 3
+ndmspc_delay: 15
 container_tool: docker
 container_custom_registries_path: "{{ ansible_facts['env']['HOME'] }}/.config/containers/registries.conf.d"
 kubeconfig: "{{ ansible_facts['env']['HOME'] }}/.kube/config"
@@ -21,8 +21,8 @@ kind_cluster_apiServerAddress: "127.0.0.1"
 metallb_version: "v0.16.1"
 kind_metallb_ip_range: "172.19.255.1-172.19.255.250"
 kund_cluster_install_retries: 1
-kind_config_path: "{{ my_cluster_wk_dir }}/kind_config.yaml"
-kind_config_map_registry_path: "{{ my_cluster_wk_dir }}/kind_config_map_registry.yaml"
+kind_config_path: "{{ ndmspc_cluster_dir }}/kind_config.yaml"
+kind_config_map_registry_path: "{{ ndmspc_cluster_dir }}/kind_config_map_registry.yaml"
 with_ingress: false
 with_metrics: false
 with_registry: false
@@ -33,10 +33,10 @@ registry_port: 5001
 registry_host_ip: 0.0.0.0
 registry_hostname: ""
 registry_ssl: false
-registry_cert_dir: "{{ my_work_dir }}/certs"
+registry_cert_dir: "{{ ndmspc_env_dir }}/certs"
 registry_ca_cert_name: "registry-ca-cert"
 registry_ca_cert_namespace: "default"
 registry_insecure_path: "{{ container_custom_registries_path }}/local.conf"
-ingress_controller_path: "{{ my_cluster_wk_dir }}/ingress_controller.yaml"
-kustomization_path: "{{ my_cluster_wk_dir }}/kustomization.yaml"
-kind_metallb_config_path: "{{ my_cluster_wk_dir }}/metallb_config.yaml"
+ingress_controller_path: "{{ ndmspc_cluster_dir }}/ingress_controller.yaml"
+kustomization_path: "{{ ndmspc_cluster_dir }}/kustomization.yaml"
+kind_metallb_config_path: "{{ ndmspc_cluster_dir }}/metallb_config.yaml"

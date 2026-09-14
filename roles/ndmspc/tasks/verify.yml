@@ -1,0 +1,65 @@
+---
+- name: "Verify ndmspc"
+  tags:
+    - verify
+  block:
+    - name: "Fail when ndmspc_domain is not set on a real cluster"
+      ansible.builtin.fail:
+        msg: >
+          ndmspc_domain is required for the {{ with_cluster }} cluster.
+          Pass it on the command line, e.g. -e ndmspc_domain=ndmspc-dev.cern.ch
+      when:
+        - with_cluster is defined
+        - with_cluster != "kind" and with_cluster != "minikube"
+        - ndmspc_domain | default('') | length == 0
+
+    - name: "Check ndmspc knative services"
+      # kubectl existence check (like the install/apply waits) so verify does
+      # not depend on the python kubernetes client.
+      ansible.builtin.shell: |
+        set -u
+        missing=""
+        {% for svc in ndmspc_services %}
+        if ! {{ kubectl_binary }} get service.serving.knative.dev {{ svc }} -n default >/dev/null 2>&1; then
+          missing="$missing {{ svc }}"
+        fi
+        {% endfor %}
+        if [ -n "$missing" ]; then
+          echo "missing:$missing" >&2
+          exit 1
+        fi
+        echo "ndmspc knative services present"
+      register: ndmspc_verify_result
+      changed_when: false
+      failed_when: false
+
+    - name: "Fail when an ndmspc knative service is missing"
+      ansible.builtin.fail:
+        msg: >
+          ndmspc services ({{ ndmspc_services | join(', ') }}) not found in
+          the default namespace. Inspect with 'kubectl get ksvc -n default'.
+      when: ndmspc_verify_result.rc != 0
+
+    - name: "Check ndmspc ws HTTPRoute"
+      ansible.builtin.shell: >
+        {{ kubectl_binary }} get httproute {{ ndmspc_ws_route_name }} -n default
+      register: ndmspc_route_result
+      changed_when: false
+      failed_when: false
+      when: ndmspc_ws_enabled | bool
+
+    - name: "Fail when the ndmspc ws HTTPRoute is missing"
+      ansible.builtin.fail:
+        msg: "{{ ndmspc_ws_route_name }} not found in the default namespace"
+      when:
+        - ndmspc_ws_enabled | bool
+        - ndmspc_route_result.rc != 0
+
+    - name: "Print ndmspc service url"
+      ansible.builtin.debug:
+        msg: "ndmspc is available at {{ ndmspc_external_url }}"
+
+    - name: "Print ndmspc websocket endpoint"
+      ansible.builtin.debug:
+        msg: "ndmspc websocket endpoint is {{ ndmspc_external_url }}{{ ndmspc_ws_path }}"
+      when: ndmspc_ws_enabled | bool

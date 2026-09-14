@@ -5,7 +5,7 @@
   vars:
     get_binary_cmd: "oc"
     get_binary_version: "{{ oc_version }}"
-    get_binary_url: "https://mirror.openshift.com/pub/openshift-v4/clients/ocp/{{ get_binary_version }}/openshift-client-{{ my_os }}-{{ get_binary_version }}.tar.gz"
+    get_binary_url: "https://mirror.openshift.com/pub/openshift-v4/clients/ocp/{{ get_binary_version }}/openshift-client-{{ ndmspc_os }}-{{ get_binary_version }}.tar.gz"
     get_binary_parse_delimeter: " "
     get_binary_parse_index: 2
     get_binary_extract: true

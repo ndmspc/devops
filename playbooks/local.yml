@@ -3,24 +3,123 @@
   hosts: all
   gather_facts: true
   vars:
-    my_work_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ndmspc/env"
-    my_bin_dir: "{{ my_work_dir }}/bin"
-    registry_cert_dir: "{{ my_work_dir }}/certs"
+    ndmspc_env_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ndmspc/env"
+    ndmspc_bin_dir: "{{ ndmspc_env_dir }}/bin"
+    registry_cert_dir: "{{ ndmspc_env_dir }}/certs"
+    # Configuration snapshot (config role): only your -e overrides are written
+    # to config-<date>-<time>.yaml at the start of the run; the reminder prints
+    # at the end (also on failure). config_file / config_export_keys live in
+    # roles/config/defaults.
     with_prerequisites: false
     prerequisites: "kubectl,minikube,kind,kn,kn-quickstart,kn-func,flux,vault,k9s,lazygit,operator-sdk"
     with_cluster: ""
-    with_registry: true
+    with_registry: false
     with_fluxcd: false
     with_knative: false
+    with_ndmspc: false
+    # External access scheme: false = http only (default), true = https on the
+    # external gateway (requires cert-manager). kind/minikube use http on the
+    # mapped host port; a real cluster (cern) terminates https on its
+    # LoadBalancer. The public hostname is user-provided on real clusters
+    # (-e ndmspc_domain=<hostname>).
+    with_https: "{{ with_cluster == 'cern' }}"
+    # Ingress provider: kind/minikube default to kourier (no LoadBalancer);
+    # cern uses the istio (gateway-api) ingress fronted by a real LoadBalancer.
+    knative_ingress: "{{ 'istio' if with_cluster == 'cern' else 'kourier' }}"
+    # with_istio defaults to false; it becomes true automatically when knative
+    # is installed with the istio (gateway-api) ingress. Set it explicitly
+    # (-e with_istio=true) to install istio on its own (extra vars win).
+    with_istio: "{{ with_knative | bool and knative_ingress == 'istio' }}"
+    # cert-manager (certmanager role) is required as soon as https is enabled
+    # on the external gateway — auto true for all clusters. The role installs
+    # cert-manager when the cluster does not provide it, and always creates the
+    # letsencrypt ClusterIssuers whose http01 challenges are routed through the
+    # istio knative-gateway (certmanager_http01_gateway_name). certmanager_email
+    # is required for the ACME account (fail-early when missing). Override with
+    # -e with_certmanager=... (extra vars win).
+    with_certmanager: "{{ (with_https | default(false)) | bool }}"
+    # External access through the istio knative-gateway. Defined at play level
+    # because both the istio role (ingressgateway nodePort/LoadBalancer) and
+    # the knative role (net-gateway-api gateway resources + the DNS-confirm and
+    # https/certificate flow) consume them. kind/minikube keep the sslip.io
+    # default; on a real cluster (cern) ndmspc_domain is required (see the
+    # fail-early task below).
+    istio_install_namespace: "istio-system"
+    # Whether the knative-gateway manifest carries the :443 TLS listener and
+    # cert-manager annotation. The knative role applies the gateway HTTP-only
+    # first and enables istio_gateway_https only after DNS for
+    # istio_gateway_hostname has been confirmed, so cert-manager never requests
+    # a certificate before the DNS entry exists.
+    istio_gateway_https: "{{ with_https | bool }}"
+    # Domain served by the external gateway (DNS must point at the LoadBalancer).
+    istio_gateway_hostname: "{% if ndmspc_domain is defined and ndmspc_domain | length > 0 %}{{ ndmspc_domain }}{% else %}ndmspc.127.0.0.1.sslip.io{% endif %}"
+    # External URL printed after install/verify:
+    #   - kind/minikube: no LoadBalancer, so the gateway is reached via the
+    #     nodePort pinned to istio_ingress_gateway_nodeport and host port 8009.
+    #   - cern/real cluster: DNS domain on the LoadBalancer, https when with_https.
+    istio_external_url: "{% if with_cluster is defined and (with_cluster == 'kind' or with_cluster == 'minikube') %}http://{{ istio_gateway_hostname }}:8009{% else %}{{ 'https' if (with_https | default(false)) | bool else 'http' }}://{{ istio_gateway_hostname }}{% endif %}"
+    # Certificate created by cert-manager (from the gateway annotation) for TLS
+    # termination on the external gateway; issuer created by the certmanager role.
+    istio_gateway_cert_name: "ndmspc-certificate"
+    istio_gateway_cert_namespace: "istio-system"
+    istio_gateway_cert_issuer: "letsencrypt-staging"
+    # DNS confirmation on a real cluster (knative role): after the operator
+    # updates the LANDB alias/set, DNS is polled (istio_gateway_dns_wait_*)
+    # until istio_gateway_hostname resolves to the gateway IP. The playbook
+    # pauses for the operator between checks (Ctrl-C then C re-checks now,
+    # Ctrl-C then A aborts; the pause module ignores ENTER while a timeout is
+    # set; auto-continues after istio_gateway_confirm_minutes) and repeats up
+    # to istio_gateway_dns_max_rounds before giving up cleanly.
+    istio_gateway_confirm_minutes: 15
+    istio_gateway_dns_wait_retries: 60
+    istio_gateway_dns_wait_delay: 10
+    istio_gateway_dns_max_rounds: 3
 
   environment:
     # User has to do 'export SSL_CERT_DIR=$HOME/.ndmspc/env/certs' when running in rootless mode
     SSL_CERT_DIR: "{{ registry_cert_dir }}"
-    PATH: "{{ my_bin_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
+    PATH: "{{ ndmspc_bin_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
 
   tasks:
     - name: "Running local"
       block:
+        - name: "Write configuration snapshot"
+          # Written first so the file always exists (also on failure or when a
+          # later step ends the play early). Only the -e overrides are exported
+          # (config role, config_export_keys/defaults); the reminder prints in
+          # the 'always' section at the end.
+          ansible.builtin.import_role:
+            name: config
+            tasks_from: snapshot.yml
+          tags:
+            - install
+            - init
+            - apply
+            - verify
+
+        - name: "Fail early when ndmspc_domain is missing on a real cluster"
+          # kind/minikube get a sslip.io default; on a real cluster (cern) the
+          # public hostname MUST be provided (-e ndmspc_domain=<hostname>).
+          # Check before any role runs so we do not deploy without it.
+          ansible.builtin.fail:
+            msg: >
+              ndmspc_domain is required for the '{{ with_cluster }}' cluster.
+              Pass it on the command line, e.g.
+              -e ndmspc_domain=ndmspc-dev.cern.ch
+          when:
+            - with_cluster is defined
+            - with_cluster | length > 0
+            - with_cluster != "kind" and with_cluster != "minikube"
+            - (with_ndmspc is defined and with_ndmspc | bool)
+              or (with_knative is defined and with_knative | bool)
+              or (with_istio is defined and with_istio | bool)
+            - ndmspc_domain is not defined or ndmspc_domain | trim | length == 0
+          tags:
+            - install
+            - init
+            - apply
+            - verify
+
         - name: "Processing prerequisites"
           tags:
             - test
@@ -51,7 +150,17 @@
         - name: "Processing tekton"
           when: with_tekton is defined and with_tekton | bool
           ansible.builtin.import_role:
-            name: olm
+            name: tekton
+
+        - name: "Processing certmanager"
+          when: with_certmanager is defined and with_certmanager | bool
+          ansible.builtin.import_role:
+            name: certmanager
+
+        - name: "Processing istio"
+          when: with_istio is defined and with_istio | bool
+          ansible.builtin.import_role:
+            name: istio
 
         - name: "Processing knative"
           when: with_knative is defined and with_knative | bool
@@ -72,8 +181,27 @@
           when: with_vault is defined and with_vault | bool
           ansible.builtin.import_role:
             name: vault
-        
+
         - name: "Processing keycloak"
           when: with_keycloak is defined and with_keycloak | bool
           ansible.builtin.import_role:
             name: keycloak
+
+        - name: "Processing ndmspc"
+          when: with_ndmspc is defined and with_ndmspc | bool
+          ansible.builtin.import_role:
+            name: ndmspc
+
+      always:
+        - name: "Print configuration snapshot reminder"
+          # Runs both on success and on failure, so the snapshot location is
+          # always visible (the file is written as the first task of this
+          # block, by the config role).
+          ansible.builtin.import_role:
+            name: config
+            tasks_from: reminder.yml
+          tags:
+            - install
+            - init
+            - apply
+            - verify

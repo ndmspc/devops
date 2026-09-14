@@ -1,0 +1,23 @@
+---
+- name: "Remove ndmspc"
+  tags:
+    - clean
+  block:
+    - name: "Remove ndmspc ws HTTPRoute"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} delete httproute {{ ndmspc_ws_route_name }} -n default
+      changed_when: true
+      failed_when: false
+      when: ndmspc_ws_enabled | bool
+
+    - name: "Remove ndmspc ws HTTPRoute manifest file"
+      ansible.builtin.file:
+        path: "{{ ndmspc_ws_route_manifest_path }}"
+        state: absent
+      when: ndmspc_ws_enabled | bool
+
+    - name: "Remove ndmspc manifest"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} delete -f {{ ndmspc_manifest_path }}
+      changed_when: true
+      failed_when: false

@@ -1,0 +1,115 @@
+---
+# Lightweight --tags apply: re-render and apply the ndmspc manifest with the
+# current variables (e.g. a new ndmspc_image, domain, autoscaling), then wait
+# for the Knative Service to be Ready again. The Service is updated in place
+# (Knative rolls a new revision); it is never removed or recreated here.
+- name: "Apply the ndmspc Knative service"
+  tags:
+    - install
+    - init
+    - apply
+  block:
+    - name: "Fail when ndmspc_domain is not set on a real cluster"
+      # kind/minikube get a sslip.io default; on a real cluster (cern) the
+      # user must provide the public hostname.
+      ansible.builtin.fail:
+        msg: >
+          ndmspc_domain is required for the {{ with_cluster }} cluster.
+          Pass it on the command line, e.g. -e ndmspc_domain=ndmspc-dev.cern.ch
+      when:
+        - with_cluster is defined
+        - with_cluster != "kind" and with_cluster != "minikube"
+        - ndmspc_domain | default('') | length == 0
+
+    - name: "Ensure {{ ndmspc_cluster_dir }} exists"
+      ansible.builtin.file:
+        path: "{{ ndmspc_cluster_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: "Render ndmspc manifest"
+      ansible.builtin.template:
+        src: ndmspc.yaml.j2
+        dest: "{{ ndmspc_manifest_path }}"
+        mode: "0644"
+
+    - name: "Apply ndmspc manifest"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} apply -f {{ ndmspc_manifest_path }}
+      register: ndmspc_apply_result
+      changed_when: true
+
+    - name: "Wait for ndmspc services to be ready"
+      # Quiet poll of every deployed Knative Service Ready condition (a shell
+      # loop instead of until/retries to avoid FAILED - RETRYING spam while the
+      # new revision rolls out).
+      ansible.builtin.shell: |
+        set -u
+        retries=60
+        delay=5
+        i=0
+        while [ "$i" -lt "$retries" ]; do
+          missing=""
+        {% for svc in ndmspc_services %}
+          state=$({{ kubectl_binary }} get service.serving.knative.dev {{ svc }} -n default -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+          if [ "$state" != "True" ]; then
+            missing="$missing {{ svc }}"
+          fi
+        {% endfor %}
+          if [ -z "$missing" ]; then
+            echo "ndmspc services are ready"
+            exit 0
+          fi
+          i=$((i + 1))
+          sleep "$delay"
+        done
+        echo "ndmspc services not ready after $((retries * delay))s: $missing" >&2
+        exit 1
+      register: ndmspc_ready_result
+      changed_when: false
+      failed_when: false
+
+    - name: "Fail when an ndmspc service did not become ready"
+      ansible.builtin.fail:
+        msg: >
+          ndmspc services ({{ ndmspc_services | join(', ') }}) did not become
+          Ready after the update. Inspect with
+          'kubectl describe service.serving.knative.dev <name> -n default' and
+          'kubectl get revisions -n default', fix and re-run.
+      when: ndmspc_ready_result.rc != 0
+
+    - name: "Resolve current ws revision"
+      # The /ws HTTPRoute pins the ws Service's current revision Service (its
+      # own Service is an ExternalName alias with no endpoints). Resolve the
+      # name now that the ws Service is Ready again.
+      ansible.builtin.command: >
+        {{ kubectl_binary }} get service.serving.knative.dev {{ ndmspc_ws_name }}
+        -n default -o jsonpath='{.status.latestReadyRevisionName}'
+      register: ndmspc_ws_revision_result
+      changed_when: false
+      when: ndmspc_ws_enabled | bool
+
+    - name: "Render ndmspc ws HTTPRoute manifest"
+      ansible.builtin.template:
+        src: ndmspc-ws-route.yaml.j2
+        dest: "{{ ndmspc_ws_route_manifest_path }}"
+        mode: "0644"
+      vars:
+        ndmspc_ws_revision: "{{ ndmspc_ws_revision_result.stdout }}"
+      when: ndmspc_ws_enabled | bool
+
+    - name: "Apply ndmspc ws HTTPRoute manifest"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} apply -f {{ ndmspc_ws_route_manifest_path }}
+      register: ndmspc_ws_route_apply_result
+      changed_when: true
+      when: ndmspc_ws_enabled | bool
+
+    - name: "Print ndmspc external URL"
+      ansible.builtin.debug:
+        msg: "ndmspc is available at {{ ndmspc_external_url }}"
+
+    - name: "Print ndmspc websocket endpoint"
+      ansible.builtin.debug:
+        msg: "ndmspc websocket endpoint is {{ ndmspc_external_url }}{{ ndmspc_ws_path }}"
+      when: ndmspc_ws_enabled | bool

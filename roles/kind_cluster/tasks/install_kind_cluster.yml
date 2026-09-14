@@ -56,11 +56,11 @@
   tags:
     - install
   kubernetes.core.k8s_cluster_info:
-  register: api_status
+  register: kind_cluster_api_status
 
 - name: "Failing when cluster failed to start"
   ansible.builtin.fail:
     msg: "Kind cluster was not able to start !!!"
-  when: api_status.failed is undefined or api_status.failed|bool
+  when: kind_cluster_api_status.failed is undefined or kind_cluster_api_status.failed|bool
   tags:
     - install

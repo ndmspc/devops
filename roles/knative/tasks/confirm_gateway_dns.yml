@@ -1,0 +1,57 @@
+---
+# One "ask the operator" round of the DNS confirmation, included in a loop from
+# install.yml. It explains what is still missing, pauses for the operator to
+# fix the LANDB alias/set (Ctrl-C then C re-checks now, Ctrl-C then A aborts —
+# the ansible pause module ignores ENTER while a timeout is set; the round
+# continues on its own after istio_gateway_confirm_minutes), then polls DNS
+# once. Every task here is skipped as soon as istio_gateway_dns_resolved is
+# true, so the remaining outer-loop rounds wind down silently.
+- name: "Tell the operator DNS is not resolving yet (round {{ istio_dns_round }})"
+  ansible.builtin.debug:
+    msg: >-
+      Round {{ istio_dns_round }}: {{ istio_gateway_hostname }} still does not
+      resolve to {{ istio_gateway_lb_ip }}. Update the LANDB alias and set
+      (ports 80/443 must be open for the {{ istio_gateway_cert_issuer }}
+      http-01 challenge), then press Ctrl-C and C to check again - or press
+      Ctrl-C and A to abort this playbook.
+  when: not (istio_gateway_dns_resolved | default(false))
+
+- name: "Pause for the LANDB alias update ({{ istio_gateway_confirm_minutes }} minutes max)"
+  ansible.builtin.pause:
+    minutes: "{{ istio_gateway_confirm_minutes }}"
+    prompt: >-
+      After updating the LANDB alias/set for {{ istio_gateway_hostname }},
+      press Ctrl-C then C to re-check DNS now, or Ctrl-C then A to abort. If
+      nothing is pressed, the check runs automatically after
+      {{ istio_gateway_confirm_minutes }} minutes.
+  when: not (istio_gateway_dns_resolved | default(false))
+
+- name: "Poll DNS for {{ istio_gateway_hostname }}"
+  # A single shell loop instead of an until/retries task: until prints a
+  # 'FAILED - RETRYING' banner on every failed attempt (every
+  # {{ istio_gateway_dns_wait_delay }}s), flooding the output during a long
+  # DNS wait. This polls quietly and only the outcome matters.
+  ansible.builtin.shell: |
+    set -u
+    retries={{ istio_gateway_dns_wait_retries }}
+    delay={{ istio_gateway_dns_wait_delay }}
+    i=0
+    while [ "$i" -lt "$retries" ]; do
+      if getent ahostsv4 {{ istio_gateway_hostname }} | awk '{print $1}' | sort -u | grep -qx '{{ istio_gateway_lb_ip }}'; then
+        echo "DNS OK: {{ istio_gateway_hostname }} resolves to {{ istio_gateway_lb_ip }}"
+        exit 0
+      fi
+      i=$((i + 1))
+      sleep "$delay"
+    done
+    echo "{{ istio_gateway_hostname }} did not resolve to {{ istio_gateway_lb_ip }} after $retries attempts" >&2
+    exit 1
+  register: istio_gateway_dns_poll
+  changed_when: false
+  failed_when: false
+  when: not (istio_gateway_dns_resolved | default(false))
+
+- name: "Remember whether DNS resolved this round"
+  ansible.builtin.set_fact:
+    istio_gateway_dns_resolved: "{{ istio_gateway_dns_poll.rc == 0 }}"
+  when: not (istio_gateway_dns_resolved | default(false))

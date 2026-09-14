@@ -1,0 +1,93 @@
+---
+# Render and apply the knative gateway (istio ingress) with the current
+# istio_gateway_https / istio_gateway_cert_issuer settings, then wait for the
+# certificate. Shared between:
+#   - the install path (included from install.yml after DNS is confirmed)
+#   - the light --tags apply path (included from main.yml), used to switch the
+#     issuer (staging -> letsencrypt) or toggle https without a full reinstall.
+# The existing gateway Certificate is recreated when its issuer no longer
+# matches istio_gateway_cert_issuer, so the switch takes effect immediately
+# (cert-manager does not update the issuerRef of an existing Certificate).
+- name: "Apply the knative gateway TLS/issuer configuration"
+  tags:
+    - install
+    - init
+    - apply
+  block:
+    - name: "Read the current gateway certificate issuer"
+      ansible.builtin.shell: >
+        {{ kubectl_binary }} get certificate {{ istio_gateway_cert_name }}
+        -n {{ istio_gateway_cert_namespace }}
+        -o jsonpath='{.spec.issuerRef.name}'
+      register: istio_gateway_cert_issuer_result
+      changed_when: false
+      failed_when: false
+
+    - name: "Delete the gateway certificate when the issuer changed"
+      # cert-manager does not update the issuerRef of an existing Certificate
+      # when the Gateway annotation changes; force a re-issue so the new issuer
+      # (e.g. letsencrypt after letsencrypt-staging) is used.
+      ansible.builtin.shell: >
+        {{ kubectl_binary }} delete certificate {{ istio_gateway_cert_name }}
+        -n {{ istio_gateway_cert_namespace }}
+      when: >
+        istio_gateway_cert_issuer_result.rc == 0
+        and istio_gateway_cert_issuer_result.stdout != istio_gateway_cert_issuer
+      changed_when: true
+
+    - name: "Render knative gateway manifest"
+      ansible.builtin.template:
+        src: knative-gateways.yaml.j2
+        dest: "{{ knative_gateways_path }}"
+        mode: "0644"
+
+    - name: "Apply knative gateways"
+      kubernetes.core.k8s:
+        state: present
+        src: "{{ knative_gateways_path }}"
+        wait: true
+        wait_sleep: 1
+        wait_timeout: 360
+        kubeconfig: "{{ kubeconfig }}"
+
+    - name: "Wait for gateway certificate {{ istio_gateway_cert_name }}"
+      # Quiet poll of the cert-manager Certificate readiness (a shell loop
+      # instead of until/retries to avoid FAILED - RETRYING spam). The
+      # Certificate is created by cert-manager from the Gateway annotation.
+      when: with_https is defined and with_https | bool
+      ansible.builtin.shell: |
+        set -u
+        retries={{ istio_gateway_dns_wait_retries }}
+        delay={{ istio_gateway_dns_wait_delay }}
+        i=0
+        while [ "$i" -lt "$retries" ]; do
+          state=$({{ kubectl_binary }} get certificate {{ istio_gateway_cert_name }} -n {{ istio_gateway_cert_namespace }} -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+          if [ "$state" = "True" ]; then
+            echo "Certificate {{ istio_gateway_cert_name }} is ready"
+            exit 0
+          fi
+          i=$((i + 1))
+          sleep "$delay"
+        done
+        echo "Certificate {{ istio_gateway_cert_name }} not ready after $retries attempts" >&2
+        exit 1
+      register: istio_gateway_cert_result
+      changed_when: false
+      failed_when: false
+
+    - name: "Fail when the gateway certificate did not become ready"
+      ansible.builtin.fail:
+        msg: >-
+          Certificate {{ istio_gateway_cert_name }} did not become ready after
+          {{ istio_gateway_dns_wait_retries }} checks. Inspect with 'kubectl
+          describe certificate {{ istio_gateway_cert_name }} -n
+          {{ istio_gateway_cert_namespace }}'. DNS for
+          {{ istio_gateway_hostname }} and inbound port 80 must work for the
+          ACME http-01 challenge; fix and re-run.
+      when:
+        - with_https is defined and with_https | bool
+        - istio_gateway_cert_result.rc != 0
+
+    - name: "Print knative ingress URL"
+      ansible.builtin.debug:
+        msg: "knative gateway (istio) is available at {{ istio_external_url }}"

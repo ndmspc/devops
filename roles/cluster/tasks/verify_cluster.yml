@@ -11,12 +11,12 @@
     - name: "Checking presence of {{ kubeconfig }}"
       ansible.builtin.stat:
         path: "{{ kubeconfig }}"
-      register: stat_result
+      register: cluster_stat_result
 
     - name: "Print error message when kubeconfig file doesn't exists"
       ansible.builtin.fail:
         msg: "kubeconfig file {{ kubeconfig ~ ' is not present !!!' }}"
-      when: not stat_result.stat.exists
+      when: not cluster_stat_result.stat.exists
 
     - name: "Verify cluster with kubeconfig"
       when:
@@ -24,23 +24,23 @@
         - kubeconfig|length > 0
       kubernetes.core.k8s_cluster_info:
         kubeconfig: "{{ kubeconfig }}"
-      register: api_status
+      register: cluster_api_status
       failed_when: false
 
     - name: "Print api exception if present"
       ansible.builtin.debug:
-        var: api_status
-      when: api_status.exception is defined
+        var: cluster_api_status
+      when: cluster_api_status.exception is defined
 
     - name: "Cluster status"
       ansible.builtin.debug:
-        msg: "Cluster is running at {{ api_status.connection.host }}"
-      when: api_status.failed is defined and not api_status.failed|bool and api_status.connection.host is defined
+        msg: "Cluster is running at {{ cluster_api_status.connection.host }}"
+      when: cluster_api_status.failed is defined and not cluster_api_status.failed|bool and cluster_api_status.connection.host is defined
 
     - name: "Failing when cluster is not running"
       ansible.builtin.fail:
         msg: "Cluster is not running !!!"
-      when: api_status.failed is undefined or api_status.failed | bool or api_status.exception is defined
+      when: cluster_api_status.failed is undefined or cluster_api_status.failed | bool or cluster_api_status.exception is defined
 
 - name: "Verify cluster local registry"
   when: with_registry is defined and with_registry|bool

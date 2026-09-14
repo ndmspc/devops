@@ -1,16 +1,16 @@
 ---
-- name: "Verify system binary '{{ sb_item }}'"
+- name: "Verify system binary '{{ prerequisites_binary_item }}'"
   tags:
     - install
     - verify
   block:
-    - name: "Check if binary is available : {{ sb_item }}"
-      ansible.builtin.command: "which {{ sb_item }}"
-      register: sb_results
+    - name: "Check if binary is available : {{ prerequisites_binary_item }}"
+      ansible.builtin.command: "which {{ prerequisites_binary_item }}"
+      register: prerequisites_binary_results
       changed_when: false
       failed_when: false
 
-    - name: "Fail binary was not found : {{ sb_item }}"
+    - name: "Fail binary was not found : {{ prerequisites_binary_item }}"
       ansible.builtin.fail:
-        msg: "'{{ sb_item }}' was not found! You need to install it first."
-      when: sb_results.rc != 0
+        msg: "'{{ prerequisites_binary_item }}' was not found! You need to install it first."
+      when: prerequisites_binary_results.rc != 0

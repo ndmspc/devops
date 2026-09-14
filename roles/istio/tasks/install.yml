@@ -1,0 +1,169 @@
+---
+- name: "Install istio"
+  tags:
+    - install
+    - init
+  block:
+    - name: "Create bin directory {{ ndmspc_bin_dir }}"
+      ansible.builtin.file:
+        path: "{{ ndmspc_bin_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: "Download and extract istioctl {{ istio_version }}"
+      ansible.builtin.unarchive:
+        src: "{{ istio_istioctl_url }}"
+        dest: "{{ ndmspc_bin_dir }}"
+        remote_src: true
+        validate_certs: "{{ istio_istioctl_validate_certs }}"
+      register: istio_istioctl_download_result
+      until: istio_istioctl_download_result is succeeded
+      retries: "{{ ndmspc_retries }}"
+      delay: "{{ ndmspc_delay }}"
+
+    - name: "Probe for pre-installed gateway-api CRDs"
+      # Clusters that already provide the Gateway API (e.g. a platform via
+      # Argo CD) manage these CRDs themselves. Do not re-apply there:
+      # server-side apply would fail with field conflicts against the existing
+      # manager (argocd-controller) and would steal its ownership. Install the
+      # bundled CRDs only when the API is absent, like certmanager does for a
+      # platform-provided cert-manager. Istiod needs them to auto-create the
+      # 'istio' GatewayClass; the knative net-gateway-api controller consumes
+      # the same CRDs later (knative role).
+      kubernetes.core.k8s_info:
+        api_version: apiextensions.k8s.io/v1
+        kind: CustomResourceDefinition
+        name: gateways.gateway.networking.k8s.io
+        kubeconfig: "{{ kubeconfig }}"
+      register: istio_gateway_api_crd_probe
+
+    - name: "Gateway API CRDs already installed, skipping CRD install"
+      ansible.builtin.debug:
+        msg: >
+          Gateway API CRDs are already provided on this cluster
+          (gateways.gateway.networking.k8s.io exists); skipping the CRD
+          install. Istio will use the existing CRDs.
+      when: istio_gateway_api_crd_probe.resources | length > 0
+
+    - name: "Install gateway-api CRDs {{ istio_gateway_api_crds_version }}"
+      when: istio_gateway_api_crd_probe.resources | length == 0
+      block:
+        - name: "Download gateway-api CRDs {{ istio_gateway_api_crds_version }}"
+          ansible.builtin.get_url:
+            url: "https://github.com/knative-extensions/net-gateway-api/releases/download/knative-{{ istio_gateway_api_crds_version }}/gateway-api.yaml"
+            dest: "{{ istio_gateway_api_crds_path }}"
+            mode: "0664"
+
+        - name: "Install gateway-api CRDs {{ istio_gateway_api_crds_version }}"
+          # Server-side apply is required: the bundled gateway-api.yaml ships
+          # the upstream httproutes CRD whose schema, when recorded in the
+          # client-side 'kubectl.kubernetes.io/last-applied-configuration'
+          # annotation, exceeds the 256 KB annotation limit and fails with
+          # 'metadata.annotations: Too long'. Server-side apply keeps that
+          # record on the server instead.
+          ansible.builtin.command: >
+            {{ kubectl_binary }} apply --server-side=true -f {{ istio_gateway_api_crds_path }}
+          changed_when: true
+
+    - name: "Install istio {{ istio_version }} (profile {{ istio_profile }})"
+      ansible.builtin.command: >
+        {{ ndmspc_bin_dir }}/{{ istio_binary }} install -y
+        --set profile={{ istio_profile }}
+        {{ istio_extra_args }}
+      register: istio_install_result
+      changed_when: true
+      # istioctl install is idempotent but always reports success; detect actual
+      # change by comparing to a marker file.
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+
+    - name: "Print istio install result"
+      ansible.builtin.debug:
+        var: istio_install_result.stdout_lines
+        verbosity: 1
+
+    - name: "Expose istio-ingressgateway on a fixed nodePort for kind/minikube"
+      # No cloud LoadBalancer on kind/minikube: the ingressgateway LoadBalancer
+      # Service stays <pending>. Pin its http2 port to the same nodePort kind
+      # already forwards from host 8009 (kind_config.yaml.j2) so the external
+      # URL (http://<domain>:8009) keeps working with the istio ingress.
+      when:
+        - with_cluster is defined
+        - with_cluster == "kind" or with_cluster == "minikube"
+        - with_https is defined and not with_https | bool
+      tags:
+        - install
+        - init
+        - apply
+      block:
+        - name: "Patch istio-ingressgateway nodePort"
+          kubernetes.core.k8s_json_patch:
+            kind: Service
+            name: istio-ingressgateway
+            namespace: "{{ istio_install_namespace }}"
+            kubeconfig: "{{ kubeconfig }}"
+            patch:
+              - op: replace
+                path: /spec/ports/1/nodePort
+                value: "{{ istio_ingress_gateway_nodeport | int }}"
+
+    - name: "Wait for istio-ingressgateway external IP (cern/real cluster)"
+      # On a real cluster the LoadBalancer Service needs an external IP before
+      # DNS can point at it. The IP is stored as a fact for the knative role,
+      # which then runs the LANDB/DNS confirmation and enables HTTPS on the
+      # knative-gateway. Skip on kind/minikube (no cloud LoadBalancer).
+      when:
+        - with_cluster is defined and with_cluster == "cern"
+      tags:
+        - install
+        - init
+        - apply
+      block:
+        - name: "Fail when ndmspc_domain is not set on a real cluster"
+          ansible.builtin.fail:
+            msg: >
+              ndmspc_domain is required for the {{ with_cluster }} cluster.
+              Pass it on the command line, e.g. -e ndmspc_domain=ndmspc-dev.cern.ch
+          when: ndmspc_domain is not defined or ndmspc_domain | length == 0
+
+        - name: "Get istio-ingressgateway service"
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: Service
+            name: istio-ingressgateway
+            namespace: "{{ istio_install_namespace }}"
+            kubeconfig: "{{ kubeconfig }}"
+          register: istio_gateway_lb_result
+          until: >
+            istio_gateway_lb_result.resources | length > 0
+            and istio_gateway_lb_result.resources[0].get('status') is mapping
+            and istio_gateway_lb_result.resources[0].get('status', {}).get('loadBalancer') is mapping
+            and istio_gateway_lb_result.resources[0].get('status', {}).get('loadBalancer', {}).get('ingress', []) | length > 0
+          # Kubernetes reports status.loadBalancer: {} as soon as the Service
+          # exists, before any IP is assigned. The .get()/default chain is
+          # deliberate: dot-access on a dict whose key is missing raises
+          # 'object of type dict has no attribute' in this Ansible/Jinja
+          # (e.g. .status.loadBalancer.ingress on {}), which aborts the until
+          # retry loop instead of waiting.
+          retries: "{{ istio_gateway_lb_wait_retries }}"
+          delay: "{{ istio_gateway_lb_wait_delay }}"
+          failed_when: false
+
+        - name: "Fail when no external IP was assigned"
+          ansible.builtin.fail:
+            msg: "istio-ingressgateway did not get a LoadBalancer external IP"
+          when: >
+            istio_gateway_lb_result.resources | length == 0
+            or istio_gateway_lb_result.resources[0].get('status') is not mapping
+            or istio_gateway_lb_result.resources[0].get('status', {}).get('loadBalancer') is not mapping
+            or istio_gateway_lb_result.resources[0].get('status', {}).get('loadBalancer', {}).get('ingress', []) | length == 0
+
+        - name: "Set istio gateway external IP fact"
+          ansible.builtin.set_fact:
+            istio_gateway_lb_ip: "{{ istio_gateway_lb_result.resources[0].status.loadBalancer.ingress[0].ip }}"
+
+        - name: "Print istio ingressgateway LoadBalancer IP"
+          # The knative role uses this fact for the LANDB alias instruction and
+          # the DNS confirmation (it runs after istio in local.yml).
+          ansible.builtin.debug:
+            msg: "istio ingressgateway LoadBalancer IP: {{ istio_gateway_lb_ip }}"

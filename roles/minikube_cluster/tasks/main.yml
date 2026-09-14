@@ -5,10 +5,10 @@
     - clean
     - install
   block:
-    - name: "Ensure that the {{ my_cluster_wk_dir ~ 'directory exists and is empty' }}"
+    - name: "Ensure that the {{ ndmspc_cluster_dir ~ 'directory exists and is empty' }}"
       ansible.builtin.file:
         state: "{{ item }}"
-        path: "{{ my_cluster_wk_dir }}"
+        path: "{{ ndmspc_cluster_dir }}"
         mode: "755"
       with_items:
         - absent
@@ -34,7 +34,10 @@
     - name: "Set default cluster plugins"
       ansible.builtin.set_fact:
         with_registry: true
-        with_ingress: true
+        # A separate ingress controller (nginx) is only needed when Knative
+        # Serving is not providing the ingress (kourier/istio gateway). When
+        # with_knative is set the ingress is handled by the Knative stack.
+        with_ingress: "{{ not (with_knative is defined and with_knative | bool) }}"
         with_metrics: true
         with_dashboard: false
       tags:
@@ -48,45 +51,45 @@
     - name: "Adding ingress addon"
       when: with_ingress is defined and with_ingress|bool
       ansible.builtin.set_fact:
-        minikube_addons_list: "{{ minikube_addons_list + ['ingress'] }}"
+        minikube_cluster_addons_list: "{{ minikube_cluster_addons_list + ['ingress'] }}"
 
     - name: "Adding ingress-dns addon"
       when: with_ingress is defined and with_ingress|bool
       ansible.builtin.set_fact:
-        minikube_addons_list: "{{ minikube_addons_list + ['ingress-dns'] }}"
+        minikube_cluster_addons_list: "{{ minikube_cluster_addons_list + ['ingress-dns'] }}"
 
     - name: "Adding metrics-server addon"
       when: with_metrics is defined and with_metrics|bool
       ansible.builtin.set_fact:
-        minikube_addons_list: "{{ minikube_addons_list + ['metrics-server'] }}"
+        minikube_cluster_addons_list: "{{ minikube_cluster_addons_list + ['metrics-server'] }}"
 
     - name: "Adding registry addon"
       when: with_registry is defined and with_registry|bool
       ansible.builtin.set_fact:
-        minikube_addons_list: "{{ minikube_addons_list + ['registry'] }}"
+        minikube_cluster_addons_list: "{{ minikube_cluster_addons_list + ['registry'] }}"
 
     - name: "Adding metallb addon"
       when: with_metallb is defined and with_metallb|bool
       ansible.builtin.set_fact:
-        minikube_addons_list: "{{ minikube_addons_list + ['metallb'] }}"
+        minikube_cluster_addons_list: "{{ minikube_cluster_addons_list + ['metallb'] }}"
 
     - name: "Adding dashboard addon"
       when: with_dashboard is defined and with_dashboard|bool
       ansible.builtin.set_fact:
-        minikube_addons_list: "{{ minikube_addons_list + ['dashboard'] }}"
+        minikube_cluster_addons_list: "{{ minikube_cluster_addons_list + ['dashboard'] }}"
 
-    - name: "Sets minikube_addons variable"
+    - name: "Sets minikube_cluster_addons variable"
       ansible.builtin.set_fact:
-        minikube_addons: "{{ minikube_addons_list | join(',') }}"
+        minikube_cluster_addons: "{{ minikube_cluster_addons_list | join(',') }}"
 
     - name: "Add extra mount to cluster"
       when: extraMountHostPath is defined and extraMountHostPath | length >0 and extraMountContainerPath is defined and extraMountContainerPath | length > 0
       ansible.builtin.set_fact:
-        extra_mount_arg: "--mount=true --mount-string={{ extraMountHostPath }}:{{ extraMountContainerPath }}"
+        minikube_cluster_extra_mount_arg: "--mount=true --mount-string={{ extraMountHostPath }}:{{ extraMountContainerPath }}"
 
-    - name: "Prints minikube_addons"
+    - name: "Prints minikube_cluster_addons"
       ansible.builtin.debug:
-        var: minikube_addons
+        var: minikube_cluster_addons
 
     - name: "Install minikube cluster with name '{{ cluster_name }}'"
       ansible.builtin.command: >
@@ -97,8 +100,8 @@
         --memory {{ minikube_memory }}
         --nodes {{ minikube_cluster_nodes }}
         --insecure-registry {{ minikube_insecure_registries }}
-        {{ extra_mount_arg }}
-        --addons={{ minikube_addons }}
+        {{ minikube_cluster_extra_mount_arg }}
+        --addons={{ minikube_cluster_addons }}
         {{ minikube_start_extra_args }}
       changed_when: true
 

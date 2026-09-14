@@ -6,7 +6,7 @@
     get_binary_cmd: "minikube"
     get_binary_version: "{{ minikube_version }}"
     get_binary_url: >
-      https://github.com/kubernetes/minikube/releases/download/v{{ get_binary_version }}/minikube-{{ my_os }}-{{ my_arch }}
+      https://github.com/kubernetes/minikube/releases/download/v{{ get_binary_version }}/minikube-{{ ndmspc_os }}-{{ ndmspc_arch }}
     # get_binary_url_latest: "https://api.github.com/repos/kubernetes-sigs/kind/releases/latest"
     get_binary_post_version_args: "| grep version"
     get_binary_parse_delimeter: "v"

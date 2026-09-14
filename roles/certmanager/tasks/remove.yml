@@ -1,0 +1,27 @@
+---
+- name: "Remove cert-manager"
+  tags:
+    - clean
+  block:
+    - name: "Check cert-manager manifest file"
+      ansible.builtin.stat:
+        path: "{{ certmanager_manifest_path }}"
+      register: certmanager_manifest_stat
+
+    - name: "Delete ClusterIssuers"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} delete clusterissuer {{ certmanager_issuer_item.name }} --ignore-not-found
+      loop: "{{ certmanager_issuers }}"
+      loop_control:
+        loop_var: certmanager_issuer_item
+      changed_when: true
+      failed_when: false
+
+    - name: "Uninstall cert-manager {{ certmanager_version }}"
+      # Only removes cert-manager when this role installed it (manifest file
+      # present). A cluster-provided cert-manager (CERN) is never touched.
+      ansible.builtin.command: >
+        {{ kubectl_binary }} delete -f {{ certmanager_manifest_path }} --ignore-not-found
+      when: certmanager_manifest_stat.stat.exists
+      changed_when: true
+      failed_when: false

@@ -1,0 +1,19 @@
+---
+- name: "Install cert-manager"
+  ansible.builtin.include_tasks:
+    file: install.yml
+  tags:
+    - install
+    - init
+
+- name: "Remove cert-manager"
+  ansible.builtin.include_tasks:
+    file: remove.yml
+  tags:
+    - clean
+
+- name: "Verify cert-manager"
+  ansible.builtin.include_tasks:
+    file: verify.yml
+  tags:
+    - verify

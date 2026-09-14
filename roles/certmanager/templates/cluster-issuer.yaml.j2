@@ -1,0 +1,39 @@
+# cert-manager ACME ClusterIssuers.
+# Rendered for every entry in certmanager_issuers. Referenced by name on the
+# external knative gateway (istio_gateway_cert_issuer, knative role):
+#   istio_gateway_cert_issuer=letsencrypt-staging (default, rate-limit safe)
+#   istio_gateway_cert_issuer=letsencrypt       (production, once validated)
+# Each issuer may define an optional 'solvers' list to override the default
+# http01 solver (e.g. for DNS-01). Otherwise the http01 solver is rendered as
+# a gatewayHTTPRoute targeting certmanager_http01_gateway_name when set (cern:
+# the istio knative-gateway), or as plain http01 when it is empty.
+{% for issuer in certmanager_issuers %}
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: {{ issuer.name }}
+spec:
+  acme:
+    email: {{ certmanager_email }}
+    server: {{ issuer.server }}
+    privateKeySecretRef:
+      name: {{ issuer.name }}-account-key
+{% if issuer.solvers is defined %}
+    solvers:
+{{ issuer.solvers | to_nice_yaml | indent(6) }}
+{% else %}
+    solvers:
+      - http01:
+{% if certmanager_http01_gateway_name | length > 0 %}
+          gatewayHTTPRoute:
+            parentRefs:
+              - group: gateway.networking.k8s.io
+                kind: Gateway
+                name: {{ certmanager_http01_gateway_name }}
+                namespace: {{ certmanager_http01_gateway_namespace }}
+{% else %}
+          {}
+{% endif %}
+{% endif %}
+{% endfor %}

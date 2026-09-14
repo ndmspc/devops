@@ -42,9 +42,9 @@
         - velero_namespaces is defined
         - velero_namespaces|length > 0
 
-    - name: "Restoring namespace {{ namespace_item }}"
+    - name: "Restoring namespace {{ velero_namespace_item }}"
       ansible.builtin.include_tasks:
         file: "restore.yml"
       loop: "{{ velero_namespace_list }}"
       loop_control:
-        loop_var: namespace_item
+        loop_var: velero_namespace_item

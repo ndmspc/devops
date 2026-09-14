@@ -5,7 +5,7 @@
   vars:
     get_binary_cmd: "kubectl"
     get_binary_version: "{{ kubectl_version }}"
-    get_binary_url: "https://dl.k8s.io/release/{{ get_binary_version }}/bin/{{ my_os }}/{{ my_arch }}/kubectl"
+    get_binary_url: "https://dl.k8s.io/release/{{ get_binary_version }}/bin/{{ ndmspc_os }}/{{ ndmspc_arch }}/kubectl"
     get_binary_parse_delimeter: " "
     get_binary_parse_index: 2
     get_binary_version_rcs: [0, 1]

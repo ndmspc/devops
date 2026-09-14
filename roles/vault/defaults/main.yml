@@ -1,10 +1,10 @@
 ---
-my_bin_dir: "{{ my_work_dir }}/bin"
-my_cluster_wk_dir: "{{ my_work_dir }}/{{ with_cluster }}"
-my_retries: 20
-my_delay: 3
-policy_autounseal_path: "{{ my_cluster_wk_dir }}/vault-policy-autounseal.hcl"
-vault_secret_path: "{{ my_cluster_wk_dir }}/vault-secrets.yaml"
+ndmspc_bin_dir: "{{ ndmspc_env_dir }}/bin"
+ndmspc_cluster_dir: "{{ ndmspc_env_dir }}/{{ with_cluster }}"
+ndmspc_retries: 20
+ndmspc_delay: 3
+policy_autounseal_path: "{{ ndmspc_cluster_dir }}/vault-policy-autounseal.hcl"
+vault_secret_path: "{{ ndmspc_cluster_dir }}/vault-secrets.yaml"
 vault_namespace: "vault"
 vault_root_token: ""
 aws_access_key_id: ""

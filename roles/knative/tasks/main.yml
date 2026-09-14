@@ -21,6 +21,19 @@
     - install
     - init
 
+- name: "Apply knative gateway TLS/issuer (lightweight --tags apply path)"
+  # Used to switch the gateway issuer (staging -> letsencrypt) or toggle https
+  # without a full reinstall: only gateway_tls.yml runs (no downloads, no DNS
+  # ask-loop). Guarded on ansible_run_tags so a full run does not execute the
+  # file twice (install.yml already includes it).
+  ansible.builtin.include_tasks:
+    file: gateway_tls.yml
+  when:
+    - knative_ingress is defined and knative_ingress == "istio"
+    - ansible_run_tags is defined and "apply" in ansible_run_tags
+  tags:
+    - apply
+
 - name: "Verify knative"
   ansible.builtin.include_tasks:
     file: verify.yml

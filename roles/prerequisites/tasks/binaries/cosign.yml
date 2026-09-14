@@ -5,7 +5,7 @@
   vars:
     get_binary_cmd: "cosign"
     get_binary_version: "{{ cosign_version }}"
-    get_binary_url: "https://github.com/sigstore/cosign/releases/download/v{{ get_binary_version }}/cosign-{{ my_os }}-{{ my_arch }}"
+    get_binary_url: "https://github.com/sigstore/cosign/releases/download/v{{ get_binary_version }}/cosign-{{ ndmspc_os }}-{{ ndmspc_arch }}"
     get_binary_version_subcmd: "version"
     get_binary_post_version_args: "| grep GitVersion"
     get_binary_parse_delimeter: "v"

@@ -13,5 +13,5 @@
   block:
     - name: "Apply kustomization for kind cluster"
       ansible.builtin.command:
-        cmd: "{{ kubectl_binary }} apply -k {{ my_cluster_wk_dir }}"
+        cmd: "{{ kubectl_binary }} apply -k {{ ndmspc_cluster_dir }}"
       changed_when: true

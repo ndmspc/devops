@@ -1,0 +1,105 @@
+---
+ndmspc_env_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
+ndmspc_cluster_dir: "{{ ndmspc_env_dir }}/{{ with_cluster | default('last-cluster') }}"
+kubectl_binary: "kubectl"
+kubeconfig: "{{ ansible_facts['env']['HOME'] }}/.kube/config"
+ndmspc_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-ngnt.yaml"
+# HTTPRoute manifest for the /ws split (rendered separately: its backend pins
+# the ws Service's current revision, which only exists after that Service is
+# Ready, so it is resolved and applied after the main manifest).
+ndmspc_ws_route_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-ws-route.yaml"
+# Container image. The image's built-in entrypoint already runs the server
+# (ndmspc-server start ngnt by default), so no command/args are set unless
+# overridden below.
+ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:v1.4.0-rc5"
+# ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:next"
+ndmspc_log_level: "DEBUG"
+# VITE_NDMSPC_API_SERVERS injected into the main (web) service container: the
+# | separated server list the ngnt web frontend offers. "Prod" points at this
+# deployment's own external URL (/api path included — the app uses it as-is);
+# "Devel" is the frontend's local default. Override per environment with -e
+# if needed.
+ndmspc_vite_api_servers: "Prod|{{ ndmspc_external_url }}/api,Devel|http://localhost:8080/api"
+# Public domain exposed via the DomainMapping.
+#   - kind/minikube: sslip.io default for local clusters.
+#   - real clusters (cern): MUST be set by the user via
+#     -e ndmspc_domain=<hostname> (e.g. ndmspc-dev.cern.ch); the install
+#     fails early when it is missing.
+ndmspc_domain: "{% if with_cluster is defined and (with_cluster == 'kind' or with_cluster == 'minikube') %}ndmspc.{{ with_cluster_ip | default('127.0.0.1') }}.sslip.io{% else %}{% endif %}"
+# External URL users actually hit:
+#   - kind/minikube: no cloud LoadBalancer, so traffic enters via the host
+#     port that kind forwards to the ingress nodePort
+#     (8009 -> 31080 in kind_config.yaml.j2). Istio (istio role) and kourier
+#     both expose their ingress there.
+#   - cern/real cluster: DNS domain on the LoadBalancer, https when with_https.
+# Set ndmspc_external_port to override the kind host port.
+ndmspc_scheme: "{{ 'https' if (with_https | default(false)) | bool else 'http' }}"
+ndmspc_external_url: "{% if with_cluster is defined and (with_cluster == 'kind' or with_cluster == 'minikube') %}http://{{ ndmspc_domain }}{{ ':' ~ ndmspc_external_port if ndmspc_external_port | default('') }}{% else %}{{ ndmspc_scheme }}://{{ ndmspc_domain }}{% endif %}"
+ndmspc_external_port: "8009"
+# Autoscaling of the main ndmspc service. The main service is always kept
+# running (ndmspc_min_scale defaults to 1): it serves the webpage for all
+# users, so it must never scale to zero. On the kourier ingress (no service
+# split, see ndmspc_ws_enabled below) it also carries the WebSockets, where
+# containerConcurrency 1 gives each user their own pod.
+ndmspc_min_scale: "1"
+ndmspc_max_scale: "10"
+ndmspc_target: "1"
+ndmspc_target_utilization_percentage: "100"
+ndmspc_window: "6s"
+ndmspc_scale_down_delay: "0s"
+ndmspc_scale_to_zero_pod_retention_period: "0s"
+# Force HTTP/1.1 for WebSocket compatibility. Kourier's gateway speaks h2c
+# by default and h2c cannot perform the HTTP/1.1 Upgrade handshake WebSockets
+# need (ws:// -> 503 connection termination / NS_ERROR_NET_EMPTY_RESPONSE).
+# The kourier.knative.dev/disable-http2 annotation forces HTTP/1.1, so it is
+# enabled automatically when the knative ingress is kourier. Override with
+# -e ndmspc_disable_http2=false if you don't need WebSocket support.
+ndmspc_disable_http2: "{{ (knative_ingress | default('kourier')) == 'kourier' }}"
+# Main service container concurrency: how many concurrent requests one pod
+# accepts. When the deployment is split (ndmspc_ws_enabled) the main service
+# only serves the page, so the single always-on pod can accept many parallel
+# requests (ndmspc_web_container_concurrency, default 100). Without the split
+# (kourier) the main service also carries one WebSocket per user, so
+# containerConcurrency must stay 1 to keep one pod per user.
+ndmspc_web_container_concurrency: "100"
+ndmspc_container_concurrency: "{{ ndmspc_web_container_concurrency if ndmspc_ws_enabled | bool else '1' }}"
+# Name of the main Knative Service and the full list of deployed Services
+# (used to wait for / verify each one).
+ndmspc_service_name: "ndmspc-ngnt-web"
+ndmspc_services: "{{ [ndmspc_service_name] + ([ndmspc_ws_name] if ndmspc_ws_enabled | bool else []) }}"
+# Second ("ws") Knative Service for per-user WebSocket isolation, plus the
+# HTTPRoute that sends /ws traffic to it. Enabled only on the istio/gateway-api
+# ingress (CERN, or kind/minikube with knative_ingress=istio). Kourier cannot
+# split one hostname across two services, so there the single main service
+# serves page + sockets (concurrency 1 = one pod per user).
+#
+# Routing note (istio/net-gateway-api): the public DomainMapping routes the
+# whole host through knative-local-gateway to the main Service, so a second
+# Service on the same host needs its own HTTPRoute. That route cannot target
+# the ws Knative Service by name (its Service is an ExternalName alias to
+# knative-local-gateway with no endpoints); it must pin the ws Service's
+# current *revision* Service and add the Knative-Serving-Namespace /
+# Knative-Serving-Revision headers so the activator routes and scales it.
+# The revision name is resolved from the ws Service status after every apply
+# (see ndmspc_ws_route_manifest_path / install + apply tasks).
+ndmspc_ws_enabled: "{{ (knative_ingress | default('kourier')) == 'istio' }}"
+ndmspc_ws_name: "ndmspc-ws-service"
+ndmspc_ws_route_name: "ndmspc-ws-route"
+ndmspc_ws_path: "/ws"
+# One WebSocket per pod: containerConcurrency 1 makes the autoscaler give each
+# concurrent user connection its own instance, so users never share a server.
+# (Future "rooms" = a group sharing one instance will need a higher concurrency
+# target and app-level routing, not this deployment layout.)
+ndmspc_ws_container_concurrency: "1"
+ndmspc_ws_min_scale: "0"
+ndmspc_ws_max_scale: "10"
+ndmspc_ws_target: "1"
+ndmspc_ws_target_utilization_percentage: "100"
+ndmspc_ws_window: "6s"
+ndmspc_ws_scale_down_delay: "0s"
+ndmspc_ws_scale_to_zero_pod_retention_period: "0s"
+# Custom command/args override (when unset, the image's built-in entrypoint
+# runs). Warning: overriding args without command can break the image's
+# entrypoint wrapper — set BOTH if you override.
+# ndmspc_command: ["ndmspc-server"]
+# ndmspc_args: ["start", "ngnt", "-m", "/usr/share/ndmspc/macros/builtin/httpNgntBase.C,/usr/share/ndmspc/macros/builtin/httpNgnt.C"]

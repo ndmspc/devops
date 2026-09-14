@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(echo \"== HTTP test ==\"; curl -sS -m 8 -o /dev/null -w \"http_code=%{http_code} size=%{size_download}\\n\" http://ndmspc.127.0.0.1.sslip.io:8009/ 2>&1; echo \"== WS upgrade test (raw) ==\"; curl -sS -m 8 -i -N \\ -H \"Connection: Upgrade\" \\ -H \"Upgrade: websocket\" \\ -H \"Sec-WebSocket-Version: 13\" \\ -H \"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\" \\ http://ndmspc.127.0.0.1.sslip.io:8009/ws/root.websocket 2>&1 | head -30)",
+      "Shell(POD=ndmspc-ngnt-service-00001-deployment-6cbc58d7db-h7hkg; echo \"== queue-proxy logs tail ==\"; kubectl logs -n default $POD -c queue-proxy --tail=20 2>&1; echo \"== app container recent logs ==\"; kubectl logs -n default $POD -c user-container --tail=20 2>&1)",
+      "Shell(echo \"== ExternalName ndmspc-ngnt-service target ==\"; kubectl get svc ndmspc-ngnt-service -n default -o jsonpath='{.spec.externalName}' 2>&1; echo; echo \"== local gateway svc ==\"; kubectl get svc knative-local-gateway -n istio-system -o jsonpath='{.spec.type} ports={.spec.ports} targetRef={.spec.selector}' 2>&1; echo; echo \"== full HTTPRoute backends ==\"; kubectl get httproute ndmspc-ngnt-service.default.127.0.0.1.sslip.io -n default -o jsonpath='{range .spec.rules[*]}{range .backendRefs[*]}kind={.kind} name={.name} port={.port}{\"\\n\"}{end}{end}' 2>&1)",
+      "Shell(echo \"== current live annotations ==\"; kubectl get ksvc ndmspc-ngnt-service -n default -o jsonpath='{.spec.template.metadata.annotations.kourier\\.knative\\.dev/disable-http2}{\"\\n\"}' 2>&1; echo \"== full ws round-trip (short) ==\"; curl -sS -m 6 -i -N -H \"Connection: Upgrade\" -H \"Upgrade: websocket\" -H \"Sec-WebSocket-Version: 13\" -H \"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\" http://ndmspc.127.0.0.1.sslip.io:8009/ws/root.websocket 2>&1 | grep -E \"HTTP/|Sec-WebSocket|error\" | head -5)",
+      "Shell(ansible-playbook:*)",
+      "Shell(cd:*)"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  }
+}

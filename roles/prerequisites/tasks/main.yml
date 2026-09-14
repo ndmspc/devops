@@ -8,7 +8,7 @@
     - make
   #    - "{{ container_tool }}-compose"
   loop_control:
-    loop_var: sb_item
+    loop_var: prerequisites_binary_item
   tags:
     - install
     - verify
@@ -34,10 +34,10 @@
 
 - name: "Install binaries"
   ansible.builtin.include_tasks:
-    file: "binaries/{{ sb_item }}.yml"
+    file: "binaries/{{ prerequisites_binary_item }}.yml"
   loop: "{{ prerequisite_list }}"
   loop_control:
-    loop_var: sb_item
+    loop_var: prerequisites_binary_item
   tags:
     - install
     - verify

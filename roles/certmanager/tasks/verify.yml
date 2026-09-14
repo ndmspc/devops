@@ -1,0 +1,43 @@
+---
+- name: "Verify cert-manager setup"
+  tags:
+    - verify
+  block:
+    - name: "Check cert-manager deployments"
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ certmanager_deployment_item }}"
+        namespace: "{{ certmanager_namespace }}"
+        kubeconfig: "{{ kubeconfig }}"
+      loop:
+        - cert-manager
+        - cert-manager-cainjector
+        - cert-manager-webhook
+      loop_control:
+        loop_var: certmanager_deployment_item
+      register: certmanager_deployments_result
+
+    - name: "Fail when a cert-manager deployment is missing"
+      ansible.builtin.fail:
+        msg: "a cert-manager deployment in {{ certmanager_namespace }} is not installed"
+      when: >
+        certmanager_deployments_result.results
+        | selectattr('resources', 'equalto', []) | list | length > 0
+
+    - name: "Print cert-manager version"
+      ansible.builtin.debug:
+        msg: "cert-manager {{ certmanager_version }} is installed"
+
+    - name: "List ClusterIssuers"
+      kubernetes.core.k8s_info:
+        api_version: cert-manager.io/v1
+        kind: ClusterIssuer
+        kubeconfig: "{{ kubeconfig }}"
+      register: certmanager_clusterissuers_result
+
+    - name: "Print ClusterIssuers"
+      ansible.builtin.debug:
+        msg: >-
+          ClusterIssuers:
+          {{ certmanager_clusterissuers_result.resources | map(attribute='metadata.name') | sort | join(', ') }}

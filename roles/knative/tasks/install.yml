@@ -7,7 +7,7 @@
     - name: "Apply knative quickstart" # noqa command-instead-of-shell
       ansible.builtin.shell: |
         set -o pipefail;
-        echo 'y\n' | {{ my_bin_dir }}/{{ knative_binary }} quickstart kind --name {{ cluster_name }}
+        echo 'y\n' | {{ ndmspc_bin_dir }}/{{ knative_binary }} quickstart kind --name {{ cluster_name }}
       register: knative_quickstart_result
       changed_when: false
       # failed_when: false
@@ -46,6 +46,29 @@
         {{ kubectl_binary }} apply -f {{ knative_serving_core_path }}
       changed_when: true
 
+    - name: "Patch configmap/config-defaults revision timeouts"
+      # Per-revision timeouts live in config-defaults. Defaults keep the
+      # upstream values; override via knative_revision_timeout_seconds /
+      # knative_revision_idle_timeout_seconds / etc. For WebSocket support the
+      # idle timeout should stay 0 (infinite) and revision-timeout-seconds may
+      # need raising for long-lived connections.
+      ansible.builtin.command: >
+        {{ kubectl_binary }}
+        patch configmap/config-defaults
+        --namespace knative-serving
+        --type merge
+        --patch '{"data":{
+          "revision-timeout-seconds":"{{ knative_revision_timeout_seconds }}",
+          "max-revision-timeout-seconds":"{{ knative_max_revision_timeout_seconds }}",
+          "revision-idle-timeout-seconds":"{{ knative_revision_idle_timeout_seconds }}",
+          "revision-response-start-timeout-seconds":"{{ knative_revision_response_start_timeout_seconds }}"
+        }}'
+      changed_when: true
+      tags:
+        - install
+        - init
+        - apply
+
     # - name: "Install knative serving core {{ knative_serving_version }}"
     #   kubernetes.core.k8s:
     #     state: present
@@ -60,53 +83,223 @@
     #   changed_when: true
 
     - name: "Install knative kourier {{ knative_serving_version }}"
-      kubernetes.core.k8s:
-        state: present
-        src: "{{ knative_kourier_path }}"
-        wait: true
-        wait_sleep: 1
-        wait_timeout: 360
-        kubeconfig: "{{ kubeconfig }}"
+      when: knative_ingress is defined and knative_ingress == "kourier"
+      block:
+        - name: "Install knative kourier {{ knative_serving_version }}"
+          kubernetes.core.k8s:
+            state: present
+            src: "{{ knative_kourier_path }}"
+            wait: true
+            wait_sleep: 1
+            wait_timeout: 360
+            kubeconfig: "{{ kubeconfig }}"
 
-    - name: "Patching configmap/config-network in knative {{ knative_serving_version }}"
+        - name: "Patching configmap/config-network in knative {{ knative_serving_version }}"
+          ansible.builtin.command: >
+            {{ kubectl_binary }}
+            patch configmap/config-network
+            --namespace knative-serving
+            --type merge
+            --patch '{"data":{"ingress-class":"kourier.ingress.networking.knative.dev"}}'
+          changed_when: true
+          tags:
+            - install
+            - init
+            - apply
+
+        - name: "Apply kourier-ingress service"
+          when: with_cluster == "minikube" or with_cluster == "kind"
+          ansible.builtin.command: >
+            {{ kubectl_binary }} apply -f {{ role_path }}/files/kourier-ingress.yaml
+          changed_when: true
+          tags:
+            - install
+            - init
+            - apply
+
+    - name: "Install knative istio (gateway-api) ingress {{ knative_serving_version }}"
+      when: knative_ingress is defined and knative_ingress == "istio"
+      block:
+        - name: "Create configmap/config-gateway in {{ knative_serving_version }}"
+          # The net-gateway-api controller hard-fails at startup when
+          # config-gateway is absent, and the remove-then-install flow can leave
+          # the controller crash-looping until this ConfigMap is recreated.
+          # Create it before applying the controller so there is no dead window.
+          kubernetes.core.k8s:
+            state: present
+            definition:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: config-gateway
+                namespace: knative-serving
+                labels:
+                  networking.knative.dev/ingress-provider: net-gateway-api
+              data:
+                external-gateways: |
+                  - class: istio
+                    gateway: istio-system/knative-gateway
+                    service: istio-system/istio-ingressgateway
+                local-gateways: |
+                  - class: istio
+                    gateway: istio-system/knative-local-gateway
+                    service: istio-system/knative-local-gateway
+                gateway-class: istio
+            kubeconfig: "{{ kubeconfig }}"
+          tags:
+            - install
+            - init
+            - apply
+
+        - name: "Install net-gateway-api {{ knative_net_gateway_api_version }}"
+          # Use kubectl apply (not the k8s module): the manifest is multi-doc and
+          # includes the empty net-gateway-api-webhook-certs secret + the
+          # ValidatingWebhookConfiguration the webhook requires at startup. The
+          # k8s module applied it only partially on kind, leaving the webhook
+          # crash-looping on "secret not found"/"no certificates configured".
+          ansible.builtin.command: >
+            {{ kubectl_binary }} apply -f {{ knative_net_gateway_api_path }}
+          changed_when: true
+
+        - name: "Patching configmap/config-network to gateway-api ingress class"
+          ansible.builtin.command: >
+            {{ kubectl_binary }}
+            patch configmap/config-network
+            --namespace knative-serving
+            --type merge
+            --patch '{"data":{"ingress-class":"gateway-api.ingress.networking.knative.dev"}}'
+          changed_when: true
+          tags:
+            - install
+            - init
+            - apply
+
+        - name: "Patching configmap/config-gateway to istio gateways"
+          ansible.builtin.command: >
+            {{ kubectl_binary }}
+            patch configmap/config-gateway
+            --namespace knative-serving
+            --type merge
+            --patch '{"data":{
+              "external-gateways":"- class: istio\n  gateway: istio-system/knative-gateway\n  service: istio-system/istio-ingressgateway\n",
+              "local-gateways":"- class: istio\n  gateway: istio-system/knative-local-gateway\n  service: istio-system/knative-local-gateway\n",
+              "gateway-class":"istio"
+            }}'
+          changed_when: true
+          tags:
+            - install
+            - init
+            - apply
+
+        - name: "Deploy knative gateways HTTP-only first"
+          # net-gateway-api config-gateway references these Gateways. They are
+          # applied HTTP-only: the :443 TLS listener and cert-manager annotation
+          # are only added later (see "Enable HTTPS on the knative gateway")
+          # once DNS for the external hostname is confirmed, so cert-manager
+          # never requests a certificate before the DNS entry exists.
+          vars:
+            istio_gateway_https: false
+          block:
+            - name: "Render knative gateway manifest (HTTP only)"
+              ansible.builtin.template:
+                src: knative-gateways.yaml.j2
+                dest: "{{ knative_gateways_path }}"
+                mode: "0644"
+
+            - name: "Apply knative gateways (HTTP only)"
+              kubernetes.core.k8s:
+                state: present
+                src: "{{ knative_gateways_path }}"
+                wait: true
+                wait_sleep: 1
+                wait_timeout: 360
+                kubeconfig: "{{ kubeconfig }}"
+
+        - name: "Confirm DNS and enable HTTPS for the external gateway (cern/real cluster)"
+          # The istio role (run before knative in local.yml) waited for the
+          # ingressgateway LoadBalancer and stored istio_gateway_lb_ip. DNS for
+          # the hostname must point there (and inbound 80/443 be open) before
+          # HTTPS/cert issuance below; ask the operator instead of failing.
+          when:
+            - with_cluster is defined and with_cluster == "cern"
+            - istio_gateway_lb_ip is defined and istio_gateway_lb_ip | length > 0
+          block:
+            - name: "Print LANDB instruction for {{ istio_gateway_hostname }}"
+              ansible.builtin.debug:
+                msg: >
+                  istio ingress gateway LoadBalancer IP: {{ istio_gateway_lb_ip }}
+                  Update the LANDB alias so {{ istio_gateway_hostname }} points
+                  at {{ istio_gateway_lb_ip }}, and add this host to your LANDB
+                  set so ports 80/443 are open for the letsencrypt (issuer
+                  {{ istio_gateway_cert_issuer }}) http-01 challenge.
+
+            - name: "Ask the operator until DNS resolves (max {{ istio_gateway_dns_max_rounds }} rounds)"
+              # Blocks and include_tasks do not support until/retries, so each
+              # round is one pass over confirm_gateway_dns.yml: explain, pause
+              # (Ctrl-C then C re-checks now, Ctrl-C then A aborts — the pause
+              # module ignores ENTER while a timeout is set; auto-continues
+              # after istio_gateway_confirm_minutes) and poll DNS once. As soon
+              # as DNS resolves, every task in the file is skipped and the
+              # remaining rounds wind down silently.
+              ansible.builtin.include_tasks:
+                file: confirm_gateway_dns.yml
+              loop: "{{ range(1, istio_gateway_dns_max_rounds + 1) | list }}"
+              loop_control:
+                loop_var: istio_dns_round
+
+            - name: "Give up asking when DNS never resolved"
+              ansible.builtin.debug:
+                msg: >-
+                  DNS for {{ istio_gateway_hostname }} still does not resolve to
+                  {{ istio_gateway_lb_ip }} after {{ istio_gateway_dns_max_rounds }}
+                  rounds. Ending the playbook - fix the LANDB alias and set
+                  (ports 80/443 must be open for the
+                  {{ istio_gateway_cert_issuer }} http-01 challenge), verify
+                  with 'dig +short @8.8.8.8 {{ istio_gateway_hostname }} A',
+                  then re-run.
+              when: not (istio_gateway_dns_resolved | default(false))
+
+            - name: "End play when the operator never confirmed DNS"
+              ansible.builtin.meta: end_play
+              when: not (istio_gateway_dns_resolved | default(false))
+
+        - name: "Apply the gateway TLS/issuer configuration"
+          # DNS for the external hostname is confirmed by this point (cern
+          # block above) or never needed (kind/minikube). Shares
+          # gateway_tls.yml with the --tags apply path: re-renders the gateway
+          # with the current istio_gateway_https / istio_gateway_cert_issuer,
+          # recreates the Certificate when the issuer changed, and waits for it
+          # to become ready.
+          ansible.builtin.include_tasks:
+            file: gateway_tls.yml
+          tags:
+            - install
+            - init
+
+    - name: "Handling kind/minikube cluster"
       when: with_cluster == "minikube" or with_cluster == "kind"
-      ansible.builtin.command: >
-        {{ kubectl_binary }}
-        patch configmap/config-network
-        --namespace knative-serving
-        --type merge
-        --patch '{"data":{"ingress-class":"kourier.ingress.networking.knative.dev"}}'
-      changed_when: true
+      block:
+        - name: "Patching configmap/config-domain in knative {{ knative_serving_version }}"
+          ansible.builtin.command: >
+            {{ kubectl_binary }}
+            patch configmap/config-domain
+            --namespace knative-serving
+            --patch '{"data": {"127.0.0.1.sslip.io": ""}}'
+          changed_when: true
+          tags:
+            - install
+            - init
+            - apply
 
-    - name: "Apply kourier-ingress service"
-      when: with_cluster == "minikube" or with_cluster == "kind"
-      ansible.builtin.command: >
-        {{ kubectl_binary }} apply -f {{ role_path }}/files/kourier-ingress.yaml
-      changed_when: true
+        - name: "Install knative serving default domain {{ knative_serving_version }}"
+          kubernetes.core.k8s:
+            state: present
+            src: "{{ knative_serving_default_domain_path }}"
+            wait: true
+            wait_sleep: 1
+            wait_timeout: 360
+            kubeconfig: "{{ kubeconfig }}"
 
-    - name: "Patching configmap/config-domain in knative {{ knative_serving_version }}"
-      when: with_cluster == "minikube" or with_cluster == "kind"
-      ansible.builtin.command: >
-        {{ kubectl_binary }}
-        patch configmap/config-domain
-        --namespace knative-serving
-        --patch '{"data": {"127.0.0.1.sslip.io": ""}}'
-      changed_when: true
-
-    # - name: "Install knative serving default domain {{ knative_serving_version }}"
-    #   ansible.builtin.command: >
-    #     {{ kubectl_binary }} apply -f {{ knative_serving_default_domain_path }}
-    #   changed_when: true
-
-    - name: "Install knative serving default domain {{ knative_serving_version }}"
-      when: with_cluster == "minikube" or with_cluster == "kind"
-      kubernetes.core.k8s:
-        state: present
-        src: "{{ knative_serving_default_domain_path }}"
-        wait: true
-        wait_sleep: 1
-        wait_timeout: 360
-        kubeconfig: "{{ kubeconfig }}"
 
     - name: "Install knative hpa {{ knative_serving_version }}"
       kubernetes.core.k8s:
@@ -117,87 +310,92 @@
         wait_timeout: 360
         kubeconfig: "{{ kubeconfig }}"
 
-    - name: "Install knative eventing crds {{ knative_eventing_version }}"
-      ansible.builtin.command: >
-        {{ kubectl_binary }} apply -f {{ knative_eventing_crds_path }}
-      changed_when: true
 
-    - name: "Install knative eventing core {{ knative_eventing_version }}"
-      ansible.builtin.command: >
-        {{ kubectl_binary }} apply -f {{ knative_eventing_core_path }}
-      changed_when: true
-
-    - name: "Install knative eventing in-memory-channel {{ knative_serving_version }}"
-      when: knative_channel is defined and knative_channel == "in-memory"
-      ansible.builtin.command: >
-        {{ kubectl_binary }} apply -f {{ knative_eventing_in_memory_channel_path }}
-      changed_when: true
-
-    - name: "Install knative eventing mt-channel-broker {{ knative_serving_version }}"
-      when: knative_channel is defined and knative_channel == "in-memory"
-      ansible.builtin.command: >
-        {{ kubectl_binary }} apply -f {{ knative_eventing_mt_channel_broker_path }}
-      changed_when: true
-
-    # - name: "Install knative eventing crds {{ knative_eventing_version }}"
-    #   kubernetes.core.k8s:
-    #     state: present
-    #     src: "{{ knative_eventing_crds_path }}"
-    #     wait: true
-    #     wait_sleep: 1
-    #     wait_timeout: 360
-    #     kubeconfig: "{{ kubeconfig }}"
-    #
-    # - name: "Install knative eventing core {{ knative_eventing_version }}"
-    #   kubernetes.core.k8s:
-    #     state: present
-    #     src: "{{ knative_eventing_core_path }}"
-    #     wait: true
-    #     wait_sleep: 1
-    #     wait_timeout: 360
-    #     kubeconfig: "{{ kubeconfig }}"
-    #
-    # - name: "Install knative eventing in-memory-channel {{ knative_eventing_version }}"
-    #   kubernetes.core.k8s:
-    #     state: present
-    #     src: "{{ knative_eventing_in_memory_channel_path }}"
-    #     wait: true
-    #     wait_sleep: 1
-    #     wait_timeout: 360
-    #     kubeconfig: "{{ kubeconfig }}"
-
-    - name: "Apply example broker"
-      when: knative_channel is defined and knative_channel == "in-memory"
+    - name: "Install knative eventing"
+      when: knative_eventing_enabled|bool
       block:
-        - name: "Generating example broker file"
-          ansible.builtin.template:
-            src: example-broker.yaml.j2
-            dest: "{{ example_broker_path }}"
-            mode: "0644"
-        - name: "Apply example broker"
-          ansible.builtin.command:
-            cmd: "{{ kubectl_binary }} apply -f {{ example_broker_path }}"
+
+        - name: "Install knative eventing crds {{ knative_eventing_version }}"
+          ansible.builtin.command: >
+            {{ kubectl_binary }} apply -f {{ knative_eventing_crds_path }}
           changed_when: true
 
-    - name: "Install knative eventing kafka-controller"
-      when: knative_channel is defined and knative_channel == "kafka"
-      ansible.builtin.command: >
-        {{ kubectl_binary }} apply -f {{ knative_eventing_kafka_controller_path }}
-      changed_when: true
+        - name: "Install knative eventing core {{ knative_eventing_version }}"
+          ansible.builtin.command: >
+            {{ kubectl_binary }} apply -f {{ knative_eventing_core_path }}
+          changed_when: true
 
-    - name: "Install knative eventing kafka-channel"
-      when: knative_channel is defined and knative_channel == "kafka"
-      ansible.builtin.command: >
-        {{ kubectl_binary }} apply -f {{ knative_eventing_kafka_channel_path }}
-      changed_when: true
+        - name: "Install knative eventing in-memory-channel {{ knative_eventing_version }}"
+          when: knative_channel is defined and knative_channel == "in-memory"
+          ansible.builtin.command: >
+            {{ kubectl_binary }} apply -f {{ knative_eventing_in_memory_channel_path }}
+          changed_when: true
 
-    - name: "Install knative eventing kafka-broker"
-      when: knative_channel is defined and knative_channel == "kafka"
-      ansible.builtin.command: >
-        {{ kubectl_binary }} apply -f {{ knative_eventing_kafka_broker_path }}
-      changed_when: true
+        - name: "Install knative eventing mt-channel-broker {{ knative_eventing_version }}"
+          when: knative_channel is defined and knative_channel == "in-memory"
+          ansible.builtin.command: >
+            {{ kubectl_binary }} apply -f {{ knative_eventing_mt_channel_broker_path }}
+          changed_when: true
 
-    - name: "Apply knative kind registry patch"
-      ansible.builtin.command:
-        cmd: '{{ kubectl_binary }} patch cm -n knative-serving config-deployment --patch ''{"data":{"registries-skipping-tag-resolving":"localhost:5001"}}'''
-      changed_when: true
+        # - name: "Install knative eventing crds {{ knative_eventing_version }}"
+        #   kubernetes.core.k8s:
+        #     state: present
+        #     src: "{{ knative_eventing_crds_path }}"
+        #     wait: true
+        #     wait_sleep: 1
+        #     wait_timeout: 360
+        #     kubeconfig: "{{ kubeconfig }}"
+        #
+        # - name: "Install knative eventing core {{ knative_eventing_version }}"
+        #   kubernetes.core.k8s:
+        #     state: present
+        #     src: "{{ knative_eventing_core_path }}"
+        #     wait: true
+        #     wait_sleep: 1
+        #     wait_timeout: 360
+        #     kubeconfig: "{{ kubeconfig }}"
+        #
+        # - name: "Install knative eventing in-memory-channel {{ knative_eventing_version }}"
+        #   kubernetes.core.k8s:
+        #     state: present
+        #     src: "{{ knative_eventing_in_memory_channel_path }}"
+        #     wait: true
+        #     wait_sleep: 1
+        #     wait_timeout: 360
+        #     kubeconfig: "{{ kubeconfig }}"
+
+        - name: "Apply example broker"
+          when: knative_channel is defined and knative_channel == "in-memory"
+          block:
+            - name: "Generating example broker file"
+              ansible.builtin.template:
+                src: example-broker.yaml.j2
+                dest: "{{ example_broker_path }}"
+                mode: "0644"
+            - name: "Apply example broker"
+              ansible.builtin.command:
+                cmd: "{{ kubectl_binary }} apply -f {{ example_broker_path }}"
+              changed_when: true
+
+        - name: "Install knative eventing kafka-controller"
+          when: knative_channel is defined and knative_channel == "kafka"
+          ansible.builtin.command: >
+            {{ kubectl_binary }} apply -f {{ knative_eventing_kafka_controller_path }}
+          changed_when: true
+
+        - name: "Install knative eventing kafka-channel"
+          when: knative_channel is defined and knative_channel == "kafka"
+          ansible.builtin.command: >
+            {{ kubectl_binary }} apply -f {{ knative_eventing_kafka_channel_path }}
+          changed_when: true
+
+        - name: "Install knative eventing kafka-broker"
+          when: knative_channel is defined and knative_channel == "kafka"
+          ansible.builtin.command: >
+            {{ kubectl_binary }} apply -f {{ knative_eventing_kafka_broker_path }}
+          changed_when: true
+
+        - name: "Apply knative kind registry patch"
+          ansible.builtin.command:
+            cmd: '{{ kubectl_binary }} patch cm -n knative-serving config-deployment --patch ''{"data":{"registries-skipping-tag-resolving":"localhost:5001"}}'''
+          changed_when: true

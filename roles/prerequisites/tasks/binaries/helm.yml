@@ -5,7 +5,7 @@
   vars:
     get_binary_cmd: "helm"
     get_binary_version: "{{ helm_version }}"
-    get_binary_url: "https://get.helm.sh/helm-{{ get_binary_version }}-{{ my_os }}-{{ my_arch }}.tar.gz"
+    get_binary_url: "https://get.helm.sh/helm-{{ get_binary_version }}-{{ ndmspc_os }}-{{ ndmspc_arch }}.tar.gz"
     get_binary_parse_delimeter: '"'
     get_binary_parse_index: 1
     get_binary_extract: true

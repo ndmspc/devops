@@ -6,54 +6,68 @@
     - clean
   block:
     - name: "Uninstall knative eventing kafka-broker"
-      when: knative_channel is defined and knative_channel == "kafka"
+      when:
+        - knative_eventing_enabled|bool
+        - knative_channel is defined and knative_channel == "kafka"
       ansible.builtin.command: >
         {{ kubectl_binary }} delete -f {{ knative_eventing_kafka_broker_path }}
       changed_when: true
       failed_when: false
 
     - name: "Uninstall knative eventing kafka-channel"
-      when: knative_channel is defined and knative_channel == "kafka"
+      when:
+        - knative_eventing_enabled|bool
+        - knative_channel is defined and knative_channel == "kafka"
       ansible.builtin.command: >
         {{ kubectl_binary }} delete -f {{ knative_eventing_kafka_channel_path }}
       changed_when: true
       failed_when: false
 
     - name: "Uninstall knative eventing kafka-controller"
-      when: knative_channel is defined and knative_channel == "kafka"
+      when:
+        - knative_eventing_enabled|bool
+        - knative_channel is defined and knative_channel == "kafka"
       ansible.builtin.command: >
         {{ kubectl_binary }} delete -f {{ knative_eventing_kafka_controller_path }}
       changed_when: true
       failed_when: false
 
     - name: "Remove example broker"
-      when: knative_channel is defined and knative_channel == "in-memory"
+      when:
+        - knative_eventing_enabled|bool
+        - knative_channel is defined and knative_channel == "in-memory"
       ansible.builtin.command:
         cmd: "{{ kubectl_binary }} delete -f {{ example_broker_path }}"
       changed_when: true
       failed_when: false
 
     - name: "Uninstall knative eventing mt-channel-broker {{ knative_eventing_version }}"
-      when: knative_channel is defined and knative_channel == "in-memory"
+      when:
+        - knative_eventing_enabled|bool
+        - knative_channel is defined and knative_channel == "in-memory"
       ansible.builtin.command: >
         {{ kubectl_binary }} delete -f {{ knative_eventing_mt_channel_broker_path }}
       changed_when: true
       failed_when: false
 
     - name: "Uninstall knative eventing in-memory-channel {{ knative_eventing_version }}"
-      when: knative_channel is defined and knative_channel == "in-memory"
+      when:
+        - knative_eventing_enabled|bool
+        - knative_channel is defined and knative_channel == "in-memory"
       ansible.builtin.command: >
         {{ kubectl_binary }} delete -f {{ knative_eventing_in_memory_channel_path }}
       changed_when: true
       failed_when: false
 
     - name: "Uninstall knative eventing core {{ knative_eventing_version }}"
+      when: knative_eventing_enabled|bool
       ansible.builtin.command: >
         {{ kubectl_binary }} delete -f {{ knative_eventing_core_path }}
       changed_when: true
       failed_when: false
 
     - name: "Uninstall knative eventing crds {{ knative_eventing_version }}"
+      when: knative_eventing_enabled|bool
       ansible.builtin.command: >
         {{ kubectl_binary }} delete -f {{ knative_eventing_crds_path }}
       changed_when: true
@@ -74,6 +88,24 @@
     - name: "Uninstall knative kourier {{ knative_serving_version }}"
       ansible.builtin.command: >
         {{ kubectl_binary }} delete -f {{ knative_kourier_path }}
+      changed_when: true
+      failed_when: false
+
+
+    - name: "Remove knative gateway resources (istio ingress)"
+      # knative-gateway / knative-local-gateway live in istio-system but belong
+      # to the knative net-gateway-api ingress; remove them before the
+      # controller and before any istio uninstall.
+      when: knative_ingress is defined and knative_ingress == "istio"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} delete -f {{ knative_gateways_path }}
+      changed_when: true
+      failed_when: false
+
+    - name: "Uninstall net-gateway-api {{ knative_net_gateway_api_version }}"
+      when: knative_ingress is defined and knative_ingress == "istio"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} delete -f {{ knative_net_gateway_api_path }}
       changed_when: true
       failed_when: false
 

@@ -6,7 +6,7 @@
     get_binary_cmd: "kn-quickstart"
     get_binary_version: "{{ kn_quickstart_version }}"
     get_binary_url: >
-      https://github.com/knative-extensions/kn-plugin-quickstart/releases/download/knative-v{{ get_binary_version }}/kn-quickstart-{{ my_os }}-{{ my_arch }}
+      https://github.com/knative-extensions/kn-plugin-quickstart/releases/download/knative-v{{ get_binary_version }}/kn-quickstart-{{ ndmspc_os }}-{{ ndmspc_arch }}
     get_binary_post_version_args: "| grep Version"
     get_binary_parse_delimeter: "v"
     get_binary_parse_index: 1

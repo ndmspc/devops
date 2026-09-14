@@ -1,0 +1,56 @@
+---
+- name: "Verify istio setup"
+  tags:
+    - verify
+  block:
+    - name: "Check istioctl version"
+      ansible.builtin.command: "{{ ndmspc_bin_dir }}/{{ istio_binary }} version --remote=false"
+      register: istio_istioctl_version_result
+      changed_when: false
+      failed_when: istio_istioctl_version_result.rc != 0
+
+    - name: "Check istiod deployment"
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        namespace: "{{ istio_install_namespace }}"
+        name: istiod
+        kubeconfig: "{{ kubeconfig }}"
+      register: istio_istiod_deployment_result
+
+    - name: "Fail when istiod is not ready"
+      ansible.builtin.fail:
+        msg: "istiod deployment in {{ istio_install_namespace }} is not ready"
+      when:
+        - istio_istiod_deployment_result.resources | length == 0
+
+    - name: "Print istio version"
+      ansible.builtin.debug:
+        msg: "istio {{ istio_version }} is installed"
+
+    - name: "Print istio ingressgateway access URL"
+      when:
+        - with_cluster is defined
+        - with_cluster == "kind" or with_cluster == "minikube"
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Service
+        name: istio-ingressgateway
+        namespace: "{{ istio_install_namespace }}"
+        kubeconfig: "{{ kubeconfig }}"
+      register: istio_gateway_service_result
+
+    - name: "Show istio external access URL"
+      when: >
+        istio_gateway_service_result.resources is defined
+        and istio_gateway_service_result.resources | length > 0
+      ansible.builtin.debug:
+        msg: "istio gateway is available at {{ istio_external_url }}"
+
+    - name: "Show istio external access URL (cern/real cluster)"
+      when:
+        - with_cluster is defined
+        - with_cluster != "kind" and with_cluster != "minikube"
+        - istio_gateway_service_result is not defined
+      ansible.builtin.debug:
+        msg: "istio gateway is available at {{ istio_external_url }}"

@@ -1,0 +1,7 @@
+---
+galaxy_info:
+  role_name: certmanager
+  author: Martin Vala
+  description: Cert-manager role
+  min_ansible_version: 2.15.0
+  license: GPL-2.0-or-later

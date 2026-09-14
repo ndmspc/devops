@@ -1,6 +1,6 @@
 ---
-my_work_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
-my_bin_dir: "{{ my_work_dir }}/bin"
+ndmspc_env_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
+ndmspc_bin_dir: "{{ ndmspc_env_dir }}/bin"
 operator_sdk_binary: operator-sdk
 olm_version: v0.31.0
 cluster_binary: "kubectl"
