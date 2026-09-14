@@ -1,0 +1,20 @@
+---
+- name: "Remove istio"
+  tags:
+    - clean
+  block:
+    - name: "Uninstall istio"
+      ansible.builtin.command: "{{ ndmspc_bin_dir }}/{{ istio_binary }} uninstall --purge -y"
+      register: istio_uninstall_result
+      changed_when: true
+      failed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+
+    - name: "Remove istio namespace {{ istio_install_namespace }}"
+      kubernetes.core.k8s:
+        api_version: v1
+        kind: Namespace
+        name: "{{ istio_install_namespace }}"
+        state: absent
+        kubeconfig: "{{ kubeconfig }}"

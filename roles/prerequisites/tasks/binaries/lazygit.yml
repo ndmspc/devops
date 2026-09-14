@@ -7,7 +7,7 @@
     get_binary_version: "{{ lazygit_version }}"
     get_binary_version_subcmd: "--version"
     get_binary_url: >
-      https://github.com/jesseduffield/lazygit/releases/download/v{{ get_binary_version }}/lazygit_{{ get_binary_version }}_{{ my_os }}_x86_64.tar.gz
+      https://github.com/jesseduffield/lazygit/releases/download/v{{ get_binary_version }}/lazygit_{{ get_binary_version }}_{{ ndmspc_os }}_x86_64.tar.gz
     get_binary_post_version_args: "| cut -d '=' -f 5"
     get_binary_parse_delimeter: ","
     get_binary_parse_index: 0

@@ -1,10 +1,10 @@
 ---
 - name: "Install kind cluster"
   block:
-    - name: "Ensure that the {{ my_cluster_wk_dir ~ 'directory exists and is empty' }}"
+    - name: "Ensure that the {{ ndmspc_cluster_dir ~ 'directory exists and is empty' }}"
       ansible.builtin.file:
         state: "{{ item }}"
-        path: "{{ my_cluster_wk_dir }}"
+        path: "{{ ndmspc_cluster_dir }}"
         mode: "755"
       with_items:
         - absent
@@ -16,7 +16,10 @@
     - name: "Set default options"
       ansible.builtin.set_fact:
         with_registry: true
-        with_ingress: true
+        # A separate ingress controller (nginx) is only needed when Knative
+        # Serving is not providing the ingress (kourier/istio gateway). When
+        # with_knative is set the ingress is handled by the Knative stack.
+        with_ingress: "{{ not (with_knative is defined and with_knative | bool) }}"
         with_metrics: true
       tags:
         - clean

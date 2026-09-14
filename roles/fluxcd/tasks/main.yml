@@ -49,12 +49,12 @@
         {{ kubeseal_binary }} --fetch-cert \
         --controller-name=sealed-secrets-controller \
         --controller-namespace=sealed-secrets
-      register: sealed_secrets_certificate_result
+      register: fluxcd_sealed_secrets_certificate_result
       changed_when: true
 
     - name: "Dump certificate to the file {{ flux_sealed_secrets_certificate_path }}"
       ansible.builtin.copy:
-        content: "{{ sealed_secrets_certificate_result.stdout }}"
+        content: "{{ fluxcd_sealed_secrets_certificate_result.stdout }}"
         dest: "{{ flux_sealed_secrets_certificate_path }}"
         mode: "0644"
 
@@ -105,9 +105,9 @@
         --repository={{ flux_bootstrap_repository }}
         --branch={{ flux_bootstrap_branch }}
         --path={{ flux_bootstrap_path }}
-      register: flux_bootstrap_result
+      register: fluxcd_bootstrap_result
       changed_when: true
 
     - name: "Print results"
       ansible.builtin.debug:
-        var: flux_bootstrap_result
+        var: fluxcd_bootstrap_result

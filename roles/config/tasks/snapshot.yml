@@ -1,0 +1,35 @@
+---
+# Write the configuration snapshot (only the -e overrides). Called from
+# playbooks/local.yml as the first task of the run, so the file always exists -
+# also on failure or when a later step ends the play early. Built inline - no
+# template file.
+- name: "Write configuration snapshot"
+  when: config_file | default('') | trim | length > 0
+  tags:
+    - install
+    - init
+    - apply
+    - verify
+  block:
+    - name: "Ensure the config file directory exists"
+      # dirname() returns "" (not ".") for a bare filename in the current
+      # directory - nothing to create in that case.
+      ansible.builtin.file:
+        path: "{{ config_file | dirname }}"
+        state: directory
+        mode: "0755"
+      when: (config_file | dirname) not in ["", ".", "./"]
+
+    - name: "Write {{ config_file }}"
+      ansible.builtin.copy:
+        content: |-
+          # Configuration snapshot (auto-generated): only variables
+          # overridden via -e. Re-apply with '--tags apply -e @{{ config_file }}'.
+          {% for key in config_export_keys -%}
+          {% set current = lookup('vars', key) -%}
+          {% if current is defined and (current | string) != (config_export_defaults.get(key, '') | string) -%}
+          {{ key }}: {{ current | to_json }}
+          {% endif -%}
+          {% endfor -%}
+        dest: "{{ config_file }}"
+        mode: "0644"

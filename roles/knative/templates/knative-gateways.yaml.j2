@@ -1,0 +1,91 @@
+# Knative net-gateway-api Gateway resources for Istio.
+# Templated so the external gateway's TLS listener is conditional on
+# istio_gateway_https (which defaults to with_https). The playbook applies the
+# gateway HTTP-only first and only re-renders/applies with TLS after DNS for
+# the external hostname has been confirmed, so cert-manager does not request a
+# certificate before the DNS entry exists:
+#   - istio_gateway_https=false (default): HTTP-only listener on :80.
+#   - istio_gateway_https=true: adds :443 HTTPS listener terminating TLS with
+#     the referenced certificate (cert-manager).
+---
+# Cluster-local gateway: ClusterIP Service fronting istio-ingressgateway:8081.
+# Used by Knative to hop external -> local -> revision. No external LB needed.
+#
+# IMPORTANT: the port is named "http" (NOT "http2"). Istio derives the
+# upstream protocol from the Service port name; naming it "http2" makes the
+# gateway envoy speak h2c to this hop, and h2c cannot perform the HTTP/1.1
+# Upgrade handshake that WebSockets require (browser ws:// -> 503 connection
+# termination / NS_ERROR_NET_EMPTY_RESPONSE). HTTP/1.1 preserves WebSocket
+# upgrades end to end.
+apiVersion: v1
+kind: Service
+metadata:
+  name: knative-local-gateway
+  namespace: {{ istio_install_namespace }}
+  labels:
+    app.kubernetes.io/component: net-gateway-api
+    app.kubernetes.io/name: knative-serving
+    experimental.istio.io/disable-gateway-port-translation: "true"
+spec:
+  type: ClusterIP
+  selector:
+    istio: ingressgateway
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8081
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: knative-local-gateway
+  namespace: {{ istio_install_namespace }}
+spec:
+  gatewayClassName: istio
+  addresses:
+    - type: Hostname
+      value: knative-local-gateway
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: All
+---
+# External gateway: serves traffic for the Knative DomainMapping.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: knative-gateway
+  namespace: {{ istio_install_namespace }}
+{% if istio_gateway_https | bool %}
+  annotations:
+    cert-manager.io/cluster-issuer: {{ istio_gateway_cert_issuer }}
+{% endif %}
+spec:
+  gatewayClassName: istio
+  addresses:
+    - type: Hostname
+      value: istio-ingressgateway
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: All
+{% if istio_gateway_https | bool %}
+    - name: https
+      port: 443
+      protocol: HTTPS
+      hostname: {{ istio_gateway_hostname }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: {{ istio_gateway_cert_name }}
+            namespace: {{ istio_gateway_cert_namespace }}
+      allowedRoutes:
+        namespaces:
+          from: All
+{% endif %}

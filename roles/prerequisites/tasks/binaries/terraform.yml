@@ -5,7 +5,7 @@
   vars:
     get_binary_cmd: "terraform"
     get_binary_version: "{{ terraform_version }}"
-    get_binary_url: "https://releases.hashicorp.com/terraform/{{ get_binary_version[1:] }}/terraform_{{ get_binary_version[1:] }}_{{ my_os }}_{{ my_arch }}.zip"
+    get_binary_url: "https://releases.hashicorp.com/terraform/{{ get_binary_version[1:] }}/terraform_{{ get_binary_version[1:] }}_{{ ndmspc_os }}_{{ ndmspc_arch }}.zip"
     get_binary_parse_delimeter: " "
     get_binary_parse_index: 1
     get_binary_extract: true

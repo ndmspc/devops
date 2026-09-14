@@ -4,12 +4,14 @@
   gather_facts: false
   vars:
     # Keycloak Connection Details
-    keycloak_url: "http://keycloak.127.0.0.1.nip.io:8008"
+    keycloak_url: "http://keycloak.127.0.0.1.sslip.io:8008"
     keycloak_user: "admin"
     keycloak_password: "admin"
     # Target Configuration
     target_realm: "ndmspc-dev"
     client_id: "ndmspc-dev-client"
+    # Access-token audience required by the NDMSPC server (aud claim)
+    token_audience: "ndmspc"
     # Vite Default URL Configuration
     vite_url: "http://localhost:5173"
     # User Configuration
@@ -56,6 +58,14 @@
         # Using attributes for fields not supported as direct parameters
         attributes:
           post.logout.redirect.uris: "+"
+        protocol_mappers:
+          - name: audience-ndmspc
+            protocol: openid-connect
+            protocolMapper: oidc-audience-mapper
+            config:
+              included.custom.audience: "{{ token_audience }}"
+              access.token.claim: true
+              id.token.claim: false
 
     - name: Create Keycloak User
       community.general.keycloak_user:

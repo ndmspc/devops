@@ -1,0 +1,6 @@
+galaxy_info:
+  role_name: ndmspc
+  author: Martin Vala
+  description: Deploys the ndmspc server (ngnt/default profile) on Knative
+  min_ansible_version: 2.15.0
+  license: GPL-2.0-or-later

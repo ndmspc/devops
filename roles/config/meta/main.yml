@@ -1,0 +1,6 @@
+galaxy_info:
+  role_name: config
+  author: Martin Vala
+  description: Configuration snapshot (only -e overrides) for the ndmspc devops playbooks
+  min_ansible_version: 2.15.0
+  license: GPL-2.0-or-later

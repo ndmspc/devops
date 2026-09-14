@@ -1,0 +1,201 @@
+---
+- name: "Install cert-manager"
+  tags:
+    - install
+    - init
+  block:
+    - name: "Check if cert-manager is already installed"
+      # Clusters that provide cert-manager (e.g. the CERN platform) already run
+      # the controller; do not re-install or touch it there, only ensure the
+      # ClusterIssuers below.
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: cert-manager
+        namespace: "{{ certmanager_namespace }}"
+        kubeconfig: "{{ kubeconfig }}"
+      register: certmanager_deployment_check
+
+    - name: "Install cert-manager {{ certmanager_version }}"
+      when: certmanager_deployment_check.resources | length == 0
+      block:
+        - name: "Create cluster directory {{ ndmspc_cluster_dir }}"
+          ansible.builtin.file:
+            path: "{{ ndmspc_cluster_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: "Download cert-manager manifest {{ certmanager_version }}"
+          ansible.builtin.get_url:
+            url: "{{ certmanager_manifest_url }}"
+            dest: "{{ certmanager_manifest_path }}"
+            mode: "0644"
+            validate_certs: "{{ certmanager_manifest_validate_certs }}"
+          register: certmanager_manifest_download_result
+          until: certmanager_manifest_download_result is succeeded
+          retries: "{{ ndmspc_retries }}"
+          delay: "{{ ndmspc_delay }}"
+
+        - name: "Install cert-manager {{ certmanager_version }}"
+          # kubectl apply (not the k8s module): the release manifest is
+          # multi-doc and mixes CRDs with namespaced resources; plain apply is
+          # idempotent and upgrade-safe, matching the upstream install
+          # instructions.
+          ansible.builtin.command: >
+            {{ kubectl_binary }} apply -f {{ certmanager_manifest_path }}
+          register: certmanager_install_result
+          changed_when: true
+
+        - name: "Print cert-manager install result"
+          ansible.builtin.debug:
+            var: certmanager_install_result.stdout_lines
+            verbosity: 1
+
+        - name: "Wait for cert-manager deployments"
+          # The webhook/cainjector must be up before cert-manager can sign
+          # anything; rollout status fails if a deployment never becomes ready.
+          ansible.builtin.command: >
+            {{ kubectl_binary }} rollout status deployment/{{ certmanager_deployment_item }} -n {{ certmanager_namespace }} --timeout=300s
+          loop:
+            - cert-manager
+            - cert-manager-cainjector
+            - cert-manager-webhook
+          loop_control:
+            loop_var: certmanager_deployment_item
+          changed_when: false
+
+        - name: "Check whether the controller uses a config file"
+          kubernetes.core.k8s_info:
+            api_version: apps/v1
+            kind: Deployment
+            name: cert-manager
+            namespace: "{{ certmanager_namespace }}"
+            kubeconfig: "{{ kubeconfig }}"
+          register: certmanager_deployment_info
+
+        - name: "Set cert-manager gateway config enabled fact"
+          ansible.builtin.set_fact:
+            certmanager_gateway_config_enabled: >-
+              {{ certmanager_deployment_info.resources[0].spec.template.spec.containers[0].args
+                 | default([]) | select('match', '^--config=') | list | length > 0 }}
+
+        - name: "Enable cert-manager Gateway API support"
+          # The gateway-shim controller (creates Certificates from Gateway
+          # annotations, e.g. on the knative-gateway) is disabled by default
+          # since cert-manager 1.15 and is enabled through the file-based
+          # controller config (gatewayAPI.enabled), not a CLI flag. The pinned
+          # upstream manifest does not set it, so add the config file and
+          # restart the controller once.
+          when: not certmanager_gateway_config_enabled
+          block:
+            - name: "Create the cert-manager controller config (gatewayAPI enabled)"
+              kubernetes.core.k8s:
+                state: present
+                definition:
+                  apiVersion: v1
+                  kind: ConfigMap
+                  metadata:
+                    name: certmanager-controller-config
+                    namespace: "{{ certmanager_namespace }}"
+                  data:
+                    config.yaml: |
+                      apiVersion: controller.config.cert-manager.io/v1alpha1
+                      kind: ControllerConfiguration
+                      gatewayAPI:
+                        enabled: true
+                kubeconfig: "{{ kubeconfig }}"
+
+            - name: "Point cert-manager at the config file and restart it"
+              # The upstream controller has no volumeMounts/volumes of its own,
+              # so the whole arrays are added (safe under the 'not enabled'
+              # guard above).
+              kubernetes.core.k8s_json_patch:
+                kind: Deployment
+                name: cert-manager
+                namespace: "{{ certmanager_namespace }}"
+                kubeconfig: "{{ kubeconfig }}"
+                patch:
+                  - op: add
+                    path: /spec/template/spec/containers/0/args/-
+                    value: "--config=/etc/cert-manager/config.yaml"
+                  - op: add
+                    path: /spec/template/spec/containers/0/volumeMounts
+                    value:
+                      - name: config
+                        mountPath: /etc/cert-manager
+                        readOnly: true
+                  - op: add
+                    path: /spec/template/spec/volumes
+                    value:
+                      - name: config
+                        configMap:
+                          name: certmanager-controller-config
+
+            - name: "Wait for the cert-manager controller rollout after the config change"
+              ansible.builtin.command: >
+                {{ kubectl_binary }} rollout status deployment/cert-manager -n {{ certmanager_namespace }} --timeout=300s
+              changed_when: false
+
+        - name: "Wait for the cert-manager webhook CA bundle"
+          # The API server validates ClusterIssuers against the webhook. Right
+          # after install the 'cert-manager-webhook' ValidatingWebhookConfiguration
+          # still has an empty caBundle until cert-manager-cainjector injects it;
+          # a hardened API server cannot fall back to system roots for that
+          # (x509 'failed to load system roots'). Wait for the injection before
+          # applying the ClusterIssuers below.
+          ansible.builtin.shell: |
+            set -u
+            retries=15
+            delay=2
+            i=0
+            while [ "$i" -lt "$retries" ]; do
+              ca=$({{ kubectl_binary }} get validatingwebhookconfiguration cert-manager-webhook -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null)
+              if [ -n "$ca" ]; then
+                echo "cert-manager webhook CA bundle injected"
+                exit 0
+              fi
+              i=$((i + 1))
+              sleep "$delay"
+            done
+            echo "cert-manager webhook CA bundle was not injected after $((retries * delay))s" >&2
+            exit 1
+          register: certmanager_webhook_ca_result
+          changed_when: false
+          failed_when: false
+
+        - name: "Fail when the cert-manager webhook CA was not injected"
+          ansible.builtin.fail:
+            msg: >
+              The cert-manager webhook CA bundle was not injected into the
+              'cert-manager-webhook' ValidatingWebhookConfiguration. Check the
+              cert-manager-cainjector logs in {{ certmanager_namespace }} and
+              re-run the playbook.
+          when: certmanager_webhook_ca_result.rc != 0
+
+    - name: "Cert-manager is already installed, skipping install"
+      ansible.builtin.debug:
+        msg: "cert-manager already runs in {{ certmanager_namespace }}; only ensuring the ClusterIssuers"
+      when: certmanager_deployment_check.resources | length > 0
+
+    - name: "Configure ACME ClusterIssuers"
+      when: certmanager_issuers | length > 0
+      block:
+        - name: "Fail early when certmanager_email is missing"
+          ansible.builtin.fail:
+            msg: >
+              certmanager_email is required to create the ACME ClusterIssuers
+              ({{ certmanager_issuers | map(attribute='name') | join(', ') }}).
+              Pass it on the command line, e.g.
+              -e certmanager_email=you@example.com
+          when: certmanager_email is not defined or certmanager_email | trim | length == 0
+
+        - name: "Render ClusterIssuer manifests"
+          ansible.builtin.template:
+            src: cluster-issuer.yaml.j2
+            dest: "{{ ndmspc_cluster_dir }}/certmanager-cluster-issuers.yaml"
+            mode: "0644"
+
+        - name: "Apply ClusterIssuers"
+          ansible.builtin.command: >
+            {{ kubectl_binary }} apply -f {{ ndmspc_cluster_dir }}/certmanager-cluster-issuers.yaml
+          changed_when: true

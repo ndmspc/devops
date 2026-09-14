@@ -16,32 +16,32 @@
       ansible.builtin.command: >
         {{ container_tool }} network inspect {{ cluster_name }}
       changed_when: true
-      register: kind_inspect_network_result
+      register: kind_cluster_inspect_network_result
 
     - name: "Set inspect network object"
       ansible.builtin.set_fact:
-        kind_inspect_network: "{{ kind_inspect_network_result.stdout | from_json }}"
+        kind_cluster_inspect_network: "{{ kind_cluster_inspect_network_result.stdout | from_json }}"
 
     - name: "Getting base ip range from docker"
       when: container_tool == "docker"
       ansible.builtin.set_fact:
-        kind_metallb_ip: "{{ kind_inspect_network[0].IPAM.Config[0].Gateway | split('.') }}"
+        kind_cluster_metallb_ip: "{{ kind_cluster_inspect_network[0].IPAM.Config[0].Gateway | split('.') }}"
 
     - name: "Getting base ip range from podman"
       when: container_tool == "podman"
       ansible.builtin.set_fact:
-        kind_metallb_ip: "{{ kind_inspect_network[0].subnets[1].gateway | split('.') }}"
+        kind_cluster_metallb_ip: "{{ kind_cluster_inspect_network[0].subnets[1].gateway | split('.') }}"
 
     - name: "Generating ip range"
       ansible.builtin.set_fact:
-        kind_metallb_ip_range: "{{ kind_metallb_ip[0] }}.{{ kind_metallb_ip[1] }}.0.200-{{ kind_metallb_ip[0] }}.{{ kind_metallb_ip[1] }}.0.250"
+        kind_cluster_metallb_ip_range: "{{ kind_cluster_metallb_ip[0] }}.{{ kind_cluster_metallb_ip[1] }}.0.200-{{ kind_cluster_metallb_ip[0] }}.{{ kind_cluster_metallb_ip[1] }}.0.250"
 
-    - name: "Print kind_metallb_ip_range"
+    - name: "Print kind_cluster_metallb_ip_range"
       ansible.builtin.debug:
-        var: kind_metallb_ip_range
+        var: kind_cluster_metallb_ip_range
         verbosity: 1
 
-    - name: "Generate metallb in range {{ kind_metallb_ip_range }}"
+    - name: "Generate metallb in range {{ kind_cluster_metallb_ip_range }}"
       ansible.builtin.template:
         src: metallb.yaml.j2
         dest: "{{ kind_metallb_config_path }}"

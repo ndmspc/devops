@@ -1,9 +1,9 @@
 ---
-my_work_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
-my_bin_dir: "{{ my_work_dir }}/bin"
-my_retries: 3
-my_delay: 15
-binary_needs_install: false
+ndmspc_env_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
+ndmspc_bin_dir: "{{ ndmspc_env_dir }}/bin"
+ndmspc_retries: 3
+ndmspc_delay: 15
+get_binary_needs_install: false
 use_latest: false
 get_binary_version_subcmd: "version"
 get_binary_post_version_args: ""

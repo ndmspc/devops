@@ -1,0 +1,40 @@
+# /ws HTTPRoute to the per-user ws Knative Service (istio/gateway-api only,
+# rendered when ndmspc_ws_enabled). The public DomainMapping owns the host and
+# routes through knative-local-gateway to the main Service; net-gateway-api
+# cannot split one host by path across two Services, so this repo-owned route
+# matches the /ws prefix on the shared knative-gateway.
+#
+# The backend must pin the ws Service's current *revision* Service (the ws
+# Knative Service's own Service is an ExternalName alias to
+# knative-local-gateway with no endpoints) and carry the Knative-Serving-*
+# headers so the activator routes the connection and scales the revision up
+# from zero. ndmspc_ws_revision is resolved from the ws Service status after
+# every install/apply and refreshed here each run.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ ndmspc_ws_route_name }}
+  namespace: default
+spec:
+  parentRefs:
+    - name: knative-gateway
+      namespace: {{ istio_install_namespace | default('istio-system') }}
+  hostnames:
+    - {{ ndmspc_domain }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ ndmspc_ws_path }}
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - name: Knative-Serving-Namespace
+                value: default
+              - name: Knative-Serving-Revision
+                value: {{ ndmspc_ws_revision }}
+      backendRefs:
+        - name: {{ ndmspc_ws_revision }}
+          port: 80

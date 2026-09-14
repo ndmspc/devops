@@ -28,7 +28,7 @@
     - name: "Dump config to file"
       ansible.builtin.copy:
         content: "{{ vault_init_result.stdout }}"
-        dest: "{{ my_cluster_wk_dir }}/vault-keys.json"
+        dest: "{{ ndmspc_cluster_dir }}/vault-keys.json"
         mode: "0644"
 
     - name: "Unseal vault"

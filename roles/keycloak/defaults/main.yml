@@ -1,7 +1,7 @@
 ---
-my_work_dir: "/tmp/.my_env"
-my_bin_dir: "{{ my_work_dir }}/bin"
-keycloak_tmp_dir: "{{ my_work_dir }}/keycloak"
+keycloak_work_dir: "/tmp/keycloak-env"
+keycloak_bin_dir: "{{ keycloak_work_dir }}/bin"
+keycloak_tmp_dir: "{{ keycloak_work_dir }}/keycloak"
 keycloak_config_path: "{{ keycloak_tmp_dir }}/keycloak.yaml"
 keycloak_image: "quay.io/keycloak/keycloak:26.5"
-keycloak_hostname: "keycloak.127.0.0.1.nip.io"
+keycloak_hostname: "keycloak.127.0.0.1.sslip.io"

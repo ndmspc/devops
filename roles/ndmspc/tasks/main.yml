@@ -1,0 +1,31 @@
+---
+- name: "Remove exiting ndmspc"
+  ansible.builtin.include_tasks:
+    file: remove.yml
+  tags:
+    - clean
+    - install
+
+- name: "Install ndmspc"
+  ansible.builtin.include_tasks:
+    file: install.yml
+  tags:
+    - install
+    - init
+
+- name: "Apply ndmspc manifest (lightweight --tags apply path)"
+  # Used to change the image / domain / autoscaling without a reinstall: only
+  # apply_manifest.yml runs (render + apply + wait Ready, no remove/recreate).
+  # Guarded on ansible_run_tags so a full run does not execute it twice
+  # (install.yml is the full path).
+  ansible.builtin.include_tasks:
+    file: apply_manifest.yml
+  when: ansible_run_tags is defined and "apply" in ansible_run_tags
+  tags:
+    - apply
+
+- name: "Verify ndmspc"
+  ansible.builtin.include_tasks:
+    file: verify.yml
+  tags:
+    - verify

@@ -5,19 +5,19 @@
     - install
     - verify
   block:
-    - name: "Set default os to 'my_os_final'"
+    - name: "Set default os to 'bin_os'"
       ansible.builtin.set_fact:
-        my_os_final: "{{ my_os }}"
+        bin_os: "{{ ndmspc_os }}"
 
     - name: "Handle macos correctly"
-      when: my_os == "darwin"
+      when: ndmspc_os == "darwin"
       ansible.builtin.set_fact:
-        my_os_final: "Darwin"
+        bin_os: "Darwin"
 
     - name: "Handle linux correctly"
-      when: my_os == "linux"
+      when: ndmspc_os == "linux"
       ansible.builtin.set_fact:
-        my_os_final: "Linux"
+        bin_os: "Linux"
 
     - name: "Install k9s binary"
       ansible.builtin.include_role:
@@ -26,7 +26,7 @@
         get_binary_cmd: "k9s"
         get_binary_version: "{{ k9s_version }}"
         get_binary_url: >
-          https://github.com/derailed/k9s/releases/download/v{{ get_binary_version }}/k9s_{{ my_os_final }}_{{ my_arch }}.tar.gz
+          https://github.com/derailed/k9s/releases/download/v{{ get_binary_version }}/k9s_{{ bin_os }}_{{ ndmspc_arch }}.tar.gz
         get_binary_post_version_args: "| grep Version"
         get_binary_parse_delimeter: "v"
         get_binary_parse_index: 1

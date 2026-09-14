@@ -36,10 +36,15 @@ nodes:
 #  - containerPort: 8080
 #    hostPort: 8081
 #    protocol: TCP
-# knative kourier port
+# Knative ingress host access: expose the ingress NodePort (kourier or istio
+# gateway both use 31080) on the host. kind has no LoadBalancer, so this is
+# the way to reach Knative services from outside the cluster (host 8009 ->
+# node 31080). Only added when Knative Serving is being installed.
+{% if with_knative is defined and with_knative | bool %}
   - containerPort: 31080
     listenAddress: 0.0.0.0
     hostPort: 8009
+{% endif %}
 {% if extraMountHostPath is defined and extraMountHostPath | length >0 and extraMountContainerPath is defined and extraMountContainerPath | length > 0 %}
   extraMounts:
   - hostPath: {{ extraMountHostPath }}

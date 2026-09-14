@@ -5,20 +5,20 @@
     - install
     - verify
   block:
-    - name: "Set default os to 'my_os_final'"
+    - name: "Set default os to 'bin_os'"
       ansible.builtin.set_fact:
-        my_os_final: "{{ my_os }}"
-        my_extension: "tar.gz"
+        bin_os: "{{ ndmspc_os }}"
+        bin_ext: "tar.gz"
         get_binary_extra_opts:
           - --strip=2
           - --wildcards
           - "*/*/gh"
 
     - name: "Handle macos correctly"
-      when: my_os == "darwin"
+      when: ndmspc_os == "darwin"
       ansible.builtin.set_fact:
-        my_os_final: "macOS"
-        my_extension: "zip"
+        bin_os: "macOS"
+        bin_ext: "zip"
         get_binary_extra_opts: []
 
     - name: "Install gh binary"
@@ -29,7 +29,7 @@
         get_binary_version: "{{ gh_version }}"
         get_binary_version_subcmd: "--version"
         get_binary_url: >
-          https://github.com/cli/cli/releases/download/v{{ get_binary_version }}/gh_{{ get_binary_version }}_{{ my_os_final }}_{{ my_arch }}.{{ my_extension }}
+          https://github.com/cli/cli/releases/download/v{{ get_binary_version }}/gh_{{ get_binary_version }}_{{ bin_os }}_{{ ndmspc_arch }}.{{ bin_ext }}
         get_binary_parse_delimeter: " "
         get_binary_parse_index: 2
         get_binary_extract: true

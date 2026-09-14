@@ -1,0 +1,38 @@
+---
+ndmspc_env_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
+ndmspc_bin_dir: "{{ ndmspc_env_dir }}/bin"
+ndmspc_cluster_dir: "{{ ndmspc_env_dir }}/{{ with_cluster | default('last-cluster') }}"
+ndmspc_retries: 3
+ndmspc_delay: 15
+kubectl_binary: "kubectl"
+kubeconfig: "{{ ansible_facts['env']['HOME'] }}/.kube/config"
+istio_binary: "istioctl"
+istio_version: "1.28.2"
+istio_arch: "amd64"
+# istio profile: minimal = istiod only (no sidecar injection). The ingress
+# gateway is enabled explicitly below.
+istio_profile: "minimal"
+istio_extra_args: "--set components.ingressGateways[0].enabled=true --set components.ingressGateways[0].name=istio-ingressgateway --set values.pilot.resources.requests.memory=512Mi --set values.pilot.resources.requests.cpu=100m"
+# On kind/minikube there is no cloud LoadBalancer: the istio-ingressgateway
+# LoadBalancer Service stays <pending>, so external traffic must reach it via a
+# nodePort. kind maps host port 8009 -> node 31080 (kind_config.yaml.j2), which
+# matches the kourier-ingress nodePort. Pinning the gateway http2 port to that
+# same nodePort keeps the same external URL when switching ingresses.
+istio_ingress_gateway_nodeport: "31080"
+# Wait for the istio-ingressgateway LoadBalancer to get an external IP on a real
+# cluster (with_cluster=cern). The IP is set as a fact (istio_gateway_lb_ip)
+# for the knative role, which owns the LANDB/DNS confirmation and HTTPS flow
+# for the knative-gateway. kind/minikube have no cloud LoadBalancer.
+istio_gateway_lb_wait_retries: 60
+istio_gateway_lb_wait_delay: 10
+# Gateway API CRDs are required before istiod starts so it auto-creates the
+# 'istio' GatewayClass. The knative net-gateway-api release ships a copy; the
+# knative role consumes the same CRDs later.
+istio_gateway_api_crds_version: "v1.23.0"
+istio_gateway_api_crds_path: "{{ ndmspc_cluster_dir }}/istio-gateway-api-crds.yaml"
+# istioctl download URL (tarball). The version is intentionally pinned and
+# matches the version tested upstream by knative-extensions/net-gateway-api.
+istio_istioctl_url: "https://github.com/istio/istio/releases/download/{{ istio_version }}/istioctl-{{ istio_version }}-linux-{{ istio_arch }}.tar.gz"
+istio_istioctl_dest: "{{ ndmspc_bin_dir }}/{{ istio_binary }}"
+istio_istioctl_extract: true
+istio_istioctl_validate_certs: true

@@ -1,0 +1,42 @@
+---
+ndmspc_env_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
+ndmspc_cluster_dir: "{{ ndmspc_env_dir }}/{{ with_cluster | default('last-cluster') }}"
+ndmspc_retries: 3
+ndmspc_delay: 15
+kubectl_binary: "kubectl"
+kubeconfig: "{{ ansible_facts['env']['HOME'] }}/.kube/config"
+# cert-manager release: upstream static manifest (all-in-one, incl. CRDs).
+# The version is intentionally pinned. Only downloaded/applied when the probe
+# below finds no existing cert-manager controller.
+certmanager_version: "1.21.1"
+# Namespace probed for an existing cert-manager controller; when one is found
+# the role skips the install and only ensures the ClusterIssuers (e.g. a
+# platform-provided cert-manager in another namespace - override this var).
+certmanager_namespace: "cert-manager"
+certmanager_manifest_url: "https://github.com/cert-manager/cert-manager/releases/download/v{{ certmanager_version }}/cert-manager.yaml"
+certmanager_manifest_path: "{{ ndmspc_cluster_dir }}/cert-manager.yaml"
+certmanager_manifest_validate_certs: true
+# Let's Encrypt account contact email, required by the ACME ClusterIssuers
+# (fail-early when empty). No certificates are issued by this role itself:
+# the external gateway flow (knative role, istio_gateway_cert_issuer) requests
+# them; letsencrypt-staging is the default.
+certmanager_email: ""
+# ClusterIssuers created by the role. letsencrypt-staging is the rate-limit
+# safe default for the external gateway certificate; letsencrypt (production)
+# is created up-front but only used once istio_gateway_cert_issuer is switched
+# to it (after alias/DNS and issuance were validated on staging). Each entry
+# can carry an optional 'solvers' list to override the default http01 solver
+# (e.g. DNS-01) — see the template.
+certmanager_issuers:
+  - name: "letsencrypt-staging"
+    server: "https://acme-staging-v02.api.letsencrypt.org/directory"
+  - name: "letsencrypt"
+    server: "https://acme-v02.api.letsencrypt.org/directory"
+# http01 solver route target: when set, issuers render a gatewayHTTPRoute
+# solver attaching the ACME challenge route to this Gateway. External traffic
+# for the deployed domain always lands on the istio ingressgateway (the DNS
+# entry points at its LoadBalancer), so the challenge must be served there:
+# the istio knative-gateway. Set to "" if you override the issuers with your
+# own solvers.
+certmanager_http01_gateway_name: "knative-gateway"
+certmanager_http01_gateway_namespace: "istio-system"

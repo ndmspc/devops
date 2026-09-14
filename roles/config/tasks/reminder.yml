@@ -1,0 +1,23 @@
+---
+# Print the end-of-run reminder about the written snapshot. Runs both on
+# success and on failure (called from the 'always' section in local.yml).
+# One-line messages keep the output clean (the current ansible callback
+# escapes newlines inside a single msg).
+- name: "Print configuration snapshot reminder"
+  when: config_file | default('') | trim | length > 0
+  tags:
+    - install
+    - init
+    - apply
+    - verify
+  block:
+    - name: "Show how to update later"
+      ansible.builtin.debug:
+        msg: "To update the deployment later, edit that file and re-run: ansible-playbook playbooks/local.yml --tags apply -e @{{ config_file }}"
+
+    - name: "Show what apply converges (https + istio gateway-api ingress)"
+      ansible.builtin.debug:
+        msg: "apply converges in place: the ndmspc Knative Service rolls a new revision, and the gateway certificate is re-issued when istio_gateway_cert_issuer changed (e.g. letsencrypt-staging -> letsencrypt)."
+      when: >
+        (with_https is defined and with_https | bool)
+        and (knative_ingress is defined and knative_ingress == "istio")
