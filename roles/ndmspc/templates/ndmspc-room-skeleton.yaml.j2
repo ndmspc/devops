@@ -1,0 +1,57 @@
+# Room skeleton handed to the ndmspc room router (ndmspc_room_router_enabled).
+#
+# The router reads this ConfigMap and clones it per room in memory, so the role
+# owns the room shape (image, env, autoscaling, securityContext) and the router
+# only stamps names/revisions. `room-skeleton.json` is JSON on purpose: the
+# router parses it with nlohmann::json (no YAML parser in the server) and builds
+# the room Knative Service + HTTPRoute around it (metadata.name, the
+# `ndmspc.io/room` label, the `?<param>=<id>` match, the pinned revision).
+#
+# One room = one Knative Service with max-scale 1, so a room is a single
+# instance; containerConcurrency/target let all its members share that pod.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ ndmspc_room_skeleton_name }}
+  namespace: default
+data:
+  room-skeleton.json: |
+    {
+      "routeParentRef": {"name": "knative-gateway", "namespace": "{{ istio_install_namespace | default('istio-system') }}"},
+      "routeHostname": "{{ ndmspc_domain }}",
+      "serviceSpec": {
+        "template": {
+          "metadata": {
+            "annotations": {
+              "autoscaling.knative.dev/min-scale": "0",
+              "autoscaling.knative.dev/max-scale": "1",
+              "autoscaling.knative.dev/metric": "concurrency",
+              "autoscaling.knative.dev/target": "{{ ndmspc_room_max_connections }}"
+            }
+          },
+          "spec": {
+            "containerConcurrency": {{ ndmspc_room_max_connections }},
+            "containers": [
+              {
+                "image": "{{ ndmspc_image }}",
+{% if ndmspc_args is defined %}
+                "args": {{ ndmspc_args | to_json }},
+{% endif %}
+                "env": [
+                  {"name": "NDMSPC_LOG_LEVEL", "value": "{{ ndmspc_log_level }}"}
+                ],
+                "ports": [{"containerPort": 8080}],
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "runAsNonRoot": true,
+                  "runAsUser": 1000,
+                  "capabilities": {"drop": ["ALL"]},
+                  "seccompProfile": {"type": "RuntimeDefault"}
+                }
+              }
+            ]
+          }
+        }
+      }
+    }

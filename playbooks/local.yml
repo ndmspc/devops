@@ -25,7 +25,9 @@
     with_https: "{{ with_cluster == 'cern' }}"
     # Ingress provider: kind/minikube default to kourier (no LoadBalancer);
     # cern uses the istio (gateway-api) ingress fronted by a real LoadBalancer.
-    knative_ingress: "{{ 'istio' if with_cluster == 'cern' else 'kourier' }}"
+    # ndmspc also forces istio: its room affinity is an Istio DestinationRule,
+    # which needs the istio ingress.
+    knative_ingress: "{{ 'istio' if (with_cluster == 'cern' or (with_ndmspc | default(false) | bool)) else 'kourier' }}"
     # with_istio defaults to false; it becomes true automatically when knative
     # is installed with the istio (gateway-api) ingress. Set it explicitly
     # (-e with_istio=true) to install istio on its own (extra vars win).

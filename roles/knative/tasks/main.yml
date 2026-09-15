@@ -21,6 +21,18 @@
     - install
     - init
 
+- name: "Apply knative local registry tag-resolution patch (lightweight --tags apply path)"
+  # Used to (re)apply the config-deployment patch without a full reinstall, e.g.
+  # when switching an image to a node-local registry. Guarded on ansible_run_tags
+  # so a full run does not execute the file twice (install.yml includes it too).
+  ansible.builtin.include_tasks:
+    file: registry.yml
+  when:
+    - knative_skip_tag_resolving_registries | length > 0
+    - ansible_run_tags is defined and "apply" in ansible_run_tags
+  tags:
+    - apply
+
 - name: "Apply knative gateway TLS/issuer (lightweight --tags apply path)"
   # Used to switch the gateway issuer (staging -> letsencrypt) or toggle https
   # without a full reinstall: only gateway_tls.yml runs (no downloads, no DNS

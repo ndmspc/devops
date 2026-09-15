@@ -11,14 +11,25 @@
     - apply
     - verify
   block:
-    - name: "Ensure the config file directory exists"
+    - name: "Check the config file directory"
       # dirname() returns "" (not ".") for a bare filename in the current
-      # directory - nothing to create in that case.
+      # directory - nothing to look at in that case.
+      ansible.builtin.stat:
+        path: "{{ config_file | dirname }}"
+      register: config_file_dir
+      when: (config_file | dirname) not in ["", ".", "./"]
+
+    - name: "Create the config file directory when missing"
+      # Only create a missing directory: running the file module on an existing
+      # one would try to enforce its mode/owner, which fails for directories the
+      # user does not own (e.g. the sticky, world-writable /tmp -> EPERM).
       ansible.builtin.file:
         path: "{{ config_file | dirname }}"
         state: directory
         mode: "0755"
-      when: (config_file | dirname) not in ["", ".", "./"]
+      when:
+        - (config_file | dirname) not in ["", ".", "./"]
+        - not config_file_dir.stat.exists
 
     - name: "Write {{ config_file }}"
       ansible.builtin.copy:

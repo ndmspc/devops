@@ -18,6 +18,9 @@ config_export_keys:
   - container_tool
   - knative_ingress
   - knative_eventing_enabled
+  - with_registry
+  - registry_port
+  - knative_local_registry_port
   - ndmspc_domain
   - with_https
   - istio_gateway_cert_issuer
@@ -30,18 +33,22 @@ config_export_keys:
   - ndmspc_min_scale
   - ndmspc_max_scale
   - ndmspc_disable_http2
-  - ndmspc_ws_enabled
-  - ndmspc_ws_min_scale
-  - ndmspc_ws_max_scale
-  - ndmspc_ws_container_concurrency
   - ndmspc_web_container_concurrency
+  - ndmspc_room_max_connections
+  - ndmspc_room_router_enabled
+  - ndmspc_room_param
+  - ndmspc_room_prefix
+  - ndmspc_room_idle_ttl
 config_export_defaults:
   with_cluster: ""
   with_knative: false
   with_ndmspc: false
   container_tool: "docker"
-  knative_ingress: "{{ 'istio' if with_cluster == 'cern' else 'kourier' }}"
+  knative_ingress: "{{ 'istio' if (with_cluster == 'cern' or (with_ndmspc | default(false) | bool)) else 'kourier' }}"
   knative_eventing_enabled: false
+  with_registry: false
+  registry_port: "5001"
+  knative_local_registry_port: "{{ registry_port | default('5001') }}"
   ndmspc_domain: "{% if with_cluster is defined and (with_cluster == 'kind' or with_cluster == 'minikube') %}ndmspc.{{ with_cluster_ip | default('127.0.0.1') }}.sslip.io{% else %}{% endif %}"
   with_https: "{{ with_cluster == 'cern' }}"
   istio_gateway_cert_issuer: "letsencrypt-staging"
@@ -53,8 +60,9 @@ config_export_defaults:
   ndmspc_min_scale: "1"
   ndmspc_max_scale: "10"
   ndmspc_disable_http2: "{{ (knative_ingress | default('kourier')) == 'kourier' }}"
-  ndmspc_ws_enabled: "{{ (knative_ingress | default('kourier')) == 'istio' }}"
-  ndmspc_ws_min_scale: "0"
-  ndmspc_ws_max_scale: "10"
-  ndmspc_ws_container_concurrency: "1"
   ndmspc_web_container_concurrency: "100"
+  ndmspc_room_max_connections: "100"
+  ndmspc_room_router_enabled: false
+  ndmspc_room_param: "room"
+  ndmspc_room_prefix: "ndmspc-room-"
+  ndmspc_room_idle_ttl: "1h"

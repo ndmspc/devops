@@ -3,18 +3,42 @@
   tags:
     - clean
   block:
-    - name: "Remove ndmspc ws HTTPRoute"
+    - name: "Remove router-managed room HTTPRoutes"
+      # Rooms the router created at runtime carry the ndmspc.io/room label; they
+      # are not part of any manifest, so delete them by label. Unconditional so
+      # leftovers are cleaned even if router mode was just disabled.
       ansible.builtin.command: >
-        {{ kubectl_binary }} delete httproute {{ ndmspc_ws_route_name }} -n default
+        {{ kubectl_binary }} delete httproute -n default -l ndmspc.io/room
       changed_when: true
       failed_when: false
-      when: ndmspc_ws_enabled | bool
 
-    - name: "Remove ndmspc ws HTTPRoute manifest file"
+    - name: "Remove router-managed room Knative Services"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} delete service.serving.knative.dev -n default -l ndmspc.io/room
+      changed_when: true
+      failed_when: false
+
+    - name: "Remove ndmspc room router RBAC"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} delete -f {{ ndmspc_room_rbac_manifest_path }}
+      changed_when: true
+      failed_when: false
+
+    - name: "Remove ndmspc room router RBAC manifest file"
       ansible.builtin.file:
-        path: "{{ ndmspc_ws_route_manifest_path }}"
+        path: "{{ ndmspc_room_rbac_manifest_path }}"
         state: absent
-      when: ndmspc_ws_enabled | bool
+
+    - name: "Remove ndmspc room skeleton"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} delete -f {{ ndmspc_room_skeleton_manifest_path }}
+      changed_when: true
+      failed_when: false
+
+    - name: "Remove ndmspc room skeleton manifest file"
+      ansible.builtin.file:
+        path: "{{ ndmspc_room_skeleton_manifest_path }}"
+        state: absent
 
     - name: "Remove ndmspc manifest"
       ansible.builtin.command: >
