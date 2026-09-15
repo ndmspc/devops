@@ -40,20 +40,34 @@
           the default namespace. Inspect with 'kubectl get ksvc -n default'.
       when: ndmspc_verify_result.rc != 0
 
-    - name: "Check ndmspc ws HTTPRoute"
-      ansible.builtin.shell: >
-        {{ kubectl_binary }} get httproute {{ ndmspc_ws_route_name }} -n default
-      register: ndmspc_route_result
+    - name: "Check ndmspc room router resources"
+      # ServiceAccount + Role + RoleBinding + skeleton ConfigMap the router needs.
+      ansible.builtin.shell: |
+        set -u
+        missing=""
+        {{ kubectl_binary }} get serviceaccount {{ ndmspc_room_router_service_account }} -n default >/dev/null 2>&1 || missing="$missing serviceaccount"
+        {{ kubectl_binary }} get role {{ ndmspc_room_router_service_account }} -n default >/dev/null 2>&1 || missing="$missing role"
+        {{ kubectl_binary }} get rolebinding {{ ndmspc_room_router_service_account }} -n default >/dev/null 2>&1 || missing="$missing rolebinding"
+        {{ kubectl_binary }} get configmap {{ ndmspc_room_skeleton_name }} -n default >/dev/null 2>&1 || missing="$missing configmap"
+        if [ -n "$missing" ]; then
+          echo "missing:$missing" >&2
+          exit 1
+        fi
+        echo "ndmspc room router resources present"
+      register: ndmspc_room_router_verify_result
       changed_when: false
       failed_when: false
-      when: ndmspc_ws_enabled | bool
+      when: ndmspc_room_router_enabled | bool
 
-    - name: "Fail when the ndmspc ws HTTPRoute is missing"
+    - name: "Fail when ndmspc room router resources are missing"
       ansible.builtin.fail:
-        msg: "{{ ndmspc_ws_route_name }} not found in the default namespace"
+        msg: >
+          Room router resources missing ({{ ndmspc_room_router_verify_result.stdout }}
+          {{ ndmspc_room_router_verify_result.stderr }}). Inspect with
+          'kubectl get sa,role,rolebinding,configmap -n default'.
       when:
-        - ndmspc_ws_enabled | bool
-        - ndmspc_route_result.rc != 0
+        - ndmspc_room_router_enabled | bool
+        - ndmspc_room_router_verify_result.rc != 0
 
     - name: "Print ndmspc service url"
       ansible.builtin.debug:
@@ -61,5 +75,9 @@
 
     - name: "Print ndmspc websocket endpoint"
       ansible.builtin.debug:
-        msg: "ndmspc websocket endpoint is {{ ndmspc_external_url }}{{ ndmspc_ws_path }}"
-      when: ndmspc_ws_enabled | bool
+        msg: "ndmspc websocket endpoint is {{ ndmspc_external_url }}/ws"
+
+    - name: "Print ndmspc room entry point"
+      ansible.builtin.debug:
+        msg: "ndmspc rooms: {{ ndmspc_external_url }}/?{{ ndmspc_room_param }}=<id>"
+      when: ndmspc_room_router_enabled | bool

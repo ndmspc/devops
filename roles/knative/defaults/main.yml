@@ -22,6 +22,18 @@ knative_revision_timeout_seconds: "300"
 knative_revision_idle_timeout_seconds: "0"
 knative_revision_response_start_timeout_seconds: "300"
 knative_max_revision_timeout_seconds: "600"
+# Knative resolves an image tag to a digest from the controller (in the
+# knative-serving namespace). A registry that is only reachable as localhost on
+# the node (the kind/minikube local registry) is NOT reachable from there, so
+# the revision fails with "Unable to fetch image ... failed to resolve image to
+# digest ... connection refused". Listing the registry here skips tag
+# resolution, so the kubelet pulls the tag through containerd's registry config
+# instead. Empty disables the patch.
+knative_local_registry_port: "{{ registry_port | default('5001') }}"
+# Skip tag resolution for a node-local registry whenever a local cluster is in
+# use (kind/minikube normally run one), or explicitly via with_registry.
+knative_local_registry_skip_tag_resolving: "{{ ((with_registry | default(false)) | bool) or ((with_cluster | default('')) in ['kind', 'minikube']) }}"
+knative_skip_tag_resolving_registries: "{{ ('localhost:' ~ knative_local_registry_port) if knative_local_registry_skip_tag_resolving | bool else '' }}"
 # Gateway API based ingress (knative_ingress: istio) uses net-gateway-api; its
 # release version tracks the knative serving version.
 knative_net_gateway_api_version: "{{ knative_serving_version }}"

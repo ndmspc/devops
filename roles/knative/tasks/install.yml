@@ -12,10 +12,14 @@
       changed_when: false
       # failed_when: false
 
-    # kubectl patch cm -n knative-serving config-deployment --patch '{"data":{"registries-skipping-tag-resolving":"localhost:5001"}}'
-    - name: "Apply knative kind registry patch"
-      ansible.builtin.command:
-        cmd: '{{ kubectl_binary }} patch cm -n knative-serving config-deployment --patch ''{"data":{"registries-skipping-tag-resolving":"localhost:5001"}}'''
+    - name: "Skip tag resolution for the kind registry"
+      # The quickstart path always uses the kind local registry.
+      ansible.builtin.command: >
+        {{ kubectl_binary }}
+        patch configmap/config-deployment
+        --namespace knative-serving
+        --type merge
+        --patch '{"data":{"registries-skipping-tag-resolving":"localhost:{{ knative_local_registry_port }}"}}'
       changed_when: true
 
     - name: "Print results"
@@ -64,6 +68,14 @@
           "revision-response-start-timeout-seconds":"{{ knative_revision_response_start_timeout_seconds }}"
         }}'
       changed_when: true
+      tags:
+        - install
+        - init
+        - apply
+
+    - name: "Skip tag resolution for the local container registry"
+      ansible.builtin.include_tasks:
+        file: registry.yml
       tags:
         - install
         - init
@@ -393,9 +405,4 @@
           when: knative_channel is defined and knative_channel == "kafka"
           ansible.builtin.command: >
             {{ kubectl_binary }} apply -f {{ knative_eventing_kafka_broker_path }}
-          changed_when: true
-
-        - name: "Apply knative kind registry patch"
-          ansible.builtin.command:
-            cmd: '{{ kubectl_binary }} patch cm -n knative-serving config-deployment --patch ''{"data":{"registries-skipping-tag-resolving":"localhost:5001"}}'''
           changed_when: true

@@ -1,0 +1,50 @@
+# RBAC for the ndmspc room router (ndmspc_room_router_enabled): the router
+# creates one Knative Service and one HTTPRoute per room at runtime, so its pod
+# ServiceAccount needs write access to those resources in the namespace.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ ndmspc_room_router_service_account }}
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ ndmspc_room_router_service_account }}
+  namespace: default
+rules:
+  # Create/read the per-room Knative Services and their status.
+  - apiGroups: ["serving.knative.dev"]
+    resources: ["services", "services/status"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Read revisions: a room's replica count only exists on the revision status
+  # (the Service status carries no scale information).
+  - apiGroups: ["serving.knative.dev"]
+    resources: ["revisions"]
+    verbs: ["get", "list", "watch"]
+  # Create/refresh the per-room HTTPRoutes.
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Read the room skeleton ConfigMap.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ ndmspc_room_router_service_account }}
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: {{ ndmspc_room_router_service_account }}
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ ndmspc_room_router_service_account }}

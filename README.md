@@ -1,20 +1,71 @@
 # devops
 
-## Preriquisites
+Ansible roles and playbooks that stand up ndmspc environments: a local `kind` or
+`minikube` cluster (or a real one), Knative Serving on the istio/gateway-api
+ingress, cert-manager, and the [ndmspc](https://gitlab.com/ndmspc/ndmspc) server —
+optionally as its **room router** (one Knative Service per room).
 
+Everything runs through one playbook, `playbooks/local.yml`, driven by `with_*`
+flags:
+
+```bash
+ansible-playbook playbooks/local.yml --tags install \
+    -e with_cluster=kind -e with_knative=true -e with_ndmspc=true
 ```
-pip install ansible ansible-lint kubernetes
+
+## Prerequisites
+
+```bash
+pip install ansible kubernetes                              # ansible + the k8s python client
+ansible-galaxy collection install kubernetes.core           # used by the roles
 ```
+
+The roles fetch the tooling they need themselves (`istioctl`, `kn`, the
+Knative/istio manifests, ...) into `~/.ndmspc/env`; `kubectl` and a container
+runtime (`podman` or `docker` — see `container_tool`) must be on the `PATH`, and
+`-e with_prerequisites=true` installs the CLI tools listed by `prerequisites`
+(kubectl, kind, minikube, kn, flux, vault, ...).
+
+## Roles
+
+| Role | What it does |
+| --- | --- |
+| `prerequisites` | Installs the CLI tools named by the `prerequisites` list |
+| `kind_cluster` / `minikube_cluster` | Creates the local cluster, with an optional local container registry (`with_registry`) |
+| `cluster` | Cluster-side setup shared by the local profiles (registry, verification) |
+| `istio` | istioctl + istiod + the ingress gateway, exposed on a fixed nodePort (kind/minikube) or a LoadBalancer (real clusters) |
+| `knative` | Knative Serving (+ optional Eventing), the net-gateway-api gateways, the https/certificate flow, and the image-tag-resolution skip for a local registry |
+| `certmanager` | cert-manager and the ACME ClusterIssuers (needed once `with_https`) |
+| `ndmspc` | The ndmspc server on Knative — optionally as the **room router** |
+| `keycloak`, `vault`, `velero`, `fluxcd`, `tekton`, `olm` | Optional extras, each behind its own `with_*` flag |
+| `config` | Writes the per-run configuration snapshot (see below) |
+
+Most roles have their own README (`roles/<name>/README.md`) documenting their
+variables, tags and usage — e.g. [`roles/ndmspc/README.md`](roles/ndmspc/README.md),
+[`roles/knative/README.md`](roles/knative/README.md),
+[`roles/istio/README.md`](roles/istio/README.md).
+
+## Cluster profiles
+
+`with_cluster` selects the profile and everything else is derived from it:
+
+| `with_cluster` | ingress | https | external URL |
+| --- | --- | --- | --- |
+| `kind` / `minikube` | kourier by default; **istio** whenever `with_ndmspc=true` | no | `http://<domain>:8009` (host port → ingress nodePort) |
+| `cern` (real cluster) | istio/gateway-api | yes | `https://<ndmspc_domain>` on the LoadBalancer |
+
+`with_ndmspc=true` forces the istio ingress because the room router writes
+Gateway API `HTTPRoute`s. Pass `-e container_tool=podman` when that is your
+runtime.
 
 ## Configuration file
 
-At the start of every run the play writes a snapshot of exactly the variables
-you overrode via `-e` to `config-<date>-<time>.yaml` in the directory where
+At the start of every run the play writes a snapshot of exactly the variables you
+overrode via `-e` to `config-<date>-<time>.yaml` in the directory where
 `ansible-playbook` was executed (e.g. `config-2026-09-09-143512.yaml`,
-gitignored). You can point it elsewhere with
-`-e config_file=/path/to/config.yaml`.
+gitignored). You can point it elsewhere with `-e config_file=/path/to/config.yaml`.
 
-Use the snapshot on later runs so install and applies share the same
+Use the snapshot on later runs so installs and applies share the same
 configuration:
 
 ```
@@ -22,8 +73,8 @@ ansible-playbook playbooks/local.yml --tags install -e @config-$(date +%F-%H%M%S
 ```
 
 After the install, edit that file (e.g. bump `ndmspc_image` or switch
-`istio_gateway_cert_issuer` to `letsencrypt`) and converge the running
-cluster with `--tags apply` — no reinstall:
+`istio_gateway_cert_issuer` to `letsencrypt`) and converge the running cluster
+with `--tags apply` — no reinstall:
 
 ```
 ansible-playbook playbooks/local.yml --tags apply -e @config-$(date +%F-%H%M%S).yaml
@@ -34,12 +85,24 @@ The exported keys are controlled by `config_export_keys` /
 `container_tool`, `ndmspc_image`, `istio_gateway_cert_issuer`; extend the list
 there to export more).
 
-## Install a local cluster with Kind and Podman
+## Install a local cluster (kind + podman)
 
+```bash
+# kind cluster + Knative + the ndmspc server (this selects the istio ingress)
+ansible-playbook playbooks/local.yml --tags install \
+    -e with_cluster=kind -e container_tool=podman \
+    -e with_knative=true -e with_ndmspc=true
+# -> ndmspc is available at http://ndmspc.127.0.0.1.sslip.io:8009
 ```
-ansible-playbook playbooks/local.yml --tags install -e with_cluster=kind -e container_tool=podman -e with_keycloak=true \
-    -e with_knative=true -e knative_eventing_enabled=false -e knative_ingress="kourier"
-```
+
+`with_ndmspc` is optional; without it the cluster comes up with Knative (and
+kourier) only. Keycloak can be added with `-e with_keycloak=true`, and the
+ndmspc server can also be deployed in room mode with
+`-e ndmspc_room_router_enabled=true` (see below).
+
+To deploy an image built from a local ndmspc checkout, push it to the kind
+registry and point the deployment at it — see the kind walkthrough in
+[`roles/ndmspc/README.md`](roles/ndmspc/README.md).
 
 ## Deploy to a real cluster (CERN)
 
@@ -54,25 +117,46 @@ ansible-playbook playbooks/local.yml --tags install -e with_cluster=cern -e with
 ```
 
 The istio install waits for the LoadBalancer IP, prints it together with the
-LANDB action (alias + open ports 80/443 for let's encrypt), then waits until
-DNS for `ndmspc_domain` resolves to that IP before continuing.
+LANDB action (alias + open ports 80/443 for let's encrypt), then waits until DNS
+for `ndmspc_domain` resolves to that IP before continuing.
 
 Requirements: the `certmanager` role (auto-enabled for `with_cluster=cern`)
 ensures the ACME ClusterIssuers — `letsencrypt-staging` is the safe default;
-switch `istio_gateway_cert_issuer=letsencrypt` once validated. CERN already
-runs cert-manager, so there the role only creates the ClusterIssuers; on a
-cluster without it, the role installs cert-manager itself. The Let's Encrypt
-account contact is passed via `certmanager_email` above. The LANDB alias/DNS
-for `ndmspc_domain` must point at the istio ingress gateway's LoadBalancer IP,
-with ports 80/443 open for the http-01 challenge.
+switch `istio_gateway_cert_issuer=letsencrypt` once validated. CERN already runs
+cert-manager, so there the role only creates the ClusterIssuers; on a cluster
+without it, the role installs cert-manager itself. The Let's Encrypt account
+contact is passed via `certmanager_email` above. The LANDB alias/DNS for
+`ndmspc_domain` must point at the istio ingress gateway's LoadBalancer IP, with
+ports 80/443 open for the http-01 challenge.
+
+## Rooms (one instance per room)
+
+With `-e ndmspc_room_router_enabled=true` the ndmspc deployment becomes a **room
+router**: it creates one Knative Service per room on demand and writes an
+`HTTPRoute` per room, so users carrying `?room=<id>` (HTTP or WebSocket) are sent
+straight to that room's own instance.
+
+```bash
+BASE=http://ndmspc.127.0.0.1.sslip.io:8009     # the external URL from the install
+
+curl -s -X POST   -H 'Content-Type: application/json' -d '{"room":"abcd123"}' "$BASE/api/room/open"    # add
+curl -s "$BASE/api/room/list"                                                                          # list
+curl -s -X GET    -H 'Content-Type: application/json' -d '{"room":"abcd123"}' "$BASE/api/room/status"  # state
+curl -s -X DELETE -H 'Content-Type: application/json' -d '{"room":"abcd123"}' "$BASE/api/room/close"   # delete
+```
+
+Rooms idle for `ndmspc_room_idle_ttl` (default `1h`) are deleted automatically;
+rooms are created with `min-scale 0`, so an idle room keeps its Service but runs
+no pods. See [`roles/ndmspc/README.md`](roles/ndmspc/README.md) for the full API,
+the router variables and the kind walkthrough.
 
 ## Re-apply configuration only (`--tags apply`)
 
 After the initial install, converge the running cluster to a new configuration
-(revision/WebSocket timeouts, `ndmspc_domain`, autoscaling, `ndmspc_image`,
-gateway issuer/https) without re-downloading, removing or re-running heavy
-installs (`istioctl`, knative CRDs, eventing, ...) — see the configuration
-file section above, or pass the changed variables directly:
+(revision/WebSocket timeouts, `ndmspc_domain`, autoscaling, `ndmspc_image`, room
+mode, gateway issuer/https) without re-downloading, removing or re-running heavy
+installs (`istioctl`, knative CRDs, eventing, ...) — see the configuration file
+section above, or pass the changed variables directly:
 
 ```
 ansible-playbook playbooks/local.yml --tags apply -e with_cluster=cern -e with_knative=true \
@@ -81,14 +165,19 @@ ansible-playbook playbooks/local.yml --tags apply -e with_cluster=cern -e with_k
 ```
 
 What `apply` runs:
-- `ndmspc` — re-render + apply the ndmspc Knative Service manifest(s) in place
-  (rolls a new revision for image/domain/autoscaling changes) and waits Ready.
-  On the istio ingress this covers both Services (main + per-user `ws`) and the
-  `/ws` HTTPRoute.
+- `ndmspc` — re-render + apply the ndmspc Knative Service manifest in place
+  (rolls a new revision for image/domain/autoscaling/room-mode changes) and
+  waits Ready. In room mode (`ndmspc_room_router_enabled`) it also applies the
+  router RBAC and the room skeleton.
 - `knative` — re-apply the gateway TLS/issuer (`gateway_tls.yml`): re-renders
   the knative-gateway with the current https/issuer, recreates the gateway
-  Certificate when `istio_gateway_cert_issuer` changed, and waits for it.
+  Certificate when `istio_gateway_cert_issuer` changed, and waits for it. It also
+  (re-applies) the local-registry tag-resolution skip.
 - `istio` / `certmanager` — nothing under `apply`.
+
+Tags across the roles: `install`/`init` (deploy, remove + install), `apply`
+(lightweight in-place convergence), `clean` (remove what the role created),
+`verify` (check the deployed resources exist).
 
 ## Initialize the keycloak for local development
 

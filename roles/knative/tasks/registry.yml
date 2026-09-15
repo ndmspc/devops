@@ -1,0 +1,24 @@
+---
+# Keep Knative from resolving image tags through the controller for a registry
+# that only exists as localhost on the node (kind/minikube local registry): the
+# controller runs in the knative-serving namespace and cannot reach it, while
+# the kubelet can, via containerd's repository config. Without this a revision
+# using e.g. `localhost:5001/...` fails with:
+#   Unable to fetch image ...: failed to resolve image to digest:
+#   Get "http://localhost:5001/v2/": dial tcp [::1]:5001: connect: connection refused
+#
+# Shared between the install path (included from install.yml) and the light
+# --tags apply path (included from main.yml), like gateway_tls.yml.
+- name: "Skip tag resolution for the local container registry"
+  ansible.builtin.command: >
+    {{ kubectl_binary }}
+    patch configmap/config-deployment
+    --namespace knative-serving
+    --type merge
+    --patch '{"data":{"registries-skipping-tag-resolving":"{{ knative_skip_tag_resolving_registries }}"}}'
+  changed_when: true
+  when: knative_skip_tag_resolving_registries | length > 0
+  tags:
+    - install
+    - init
+    - apply

@@ -4,21 +4,20 @@ ndmspc_cluster_dir: "{{ ndmspc_env_dir }}/{{ with_cluster | default('last-cluste
 kubectl_binary: "kubectl"
 kubeconfig: "{{ ansible_facts['env']['HOME'] }}/.kube/config"
 ndmspc_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-ngnt.yaml"
-# HTTPRoute manifest for the /ws split (rendered separately: its backend pins
-# the ws Service's current revision, which only exists after that Service is
-# Ready, so it is resolved and applied after the main manifest).
-ndmspc_ws_route_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-ws-route.yaml"
+# Room router manifests. Rendered separately: the RBAC must exist before the
+# router Service starts, and the skeleton is read by the router at runtime.
+ndmspc_room_rbac_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-room-rbac.yaml"
+ndmspc_room_skeleton_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-room-skeleton.yaml"
 # Container image. The image's built-in entrypoint already runs the server
 # (ndmspc-server start ngnt by default), so no command/args are set unless
 # overridden below.
 ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:v1.4.0-rc5"
 # ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:next"
 ndmspc_log_level: "DEBUG"
-# VITE_NDMSPC_API_SERVERS injected into the main (web) service container: the
-# | separated server list the ngnt web frontend offers. "Prod" points at this
-# deployment's own external URL (/api path included — the app uses it as-is);
-# "Devel" is the frontend's local default. Override per environment with -e
-# if needed.
+# VITE_NDMSPC_API_SERVERS injected into the entry container: the | separated
+# server list the ngnt web frontend offers. "Prod" points at this deployment's
+# own external URL (/api path included — the app uses it as-is); "Devel" is the
+# frontend's local default. Override per environment with -e if needed.
 ndmspc_vite_api_servers: "Prod|{{ ndmspc_external_url }}/api,Devel|http://localhost:8080/api"
 # Public domain exposed via the DomainMapping.
 #   - kind/minikube: sslip.io default for local clusters.
@@ -36,11 +35,49 @@ ndmspc_domain: "{% if with_cluster is defined and (with_cluster == 'kind' or wit
 ndmspc_scheme: "{{ 'https' if (with_https | default(false)) | bool else 'http' }}"
 ndmspc_external_url: "{% if with_cluster is defined and (with_cluster == 'kind' or with_cluster == 'minikube') %}http://{{ ndmspc_domain }}{{ ':' ~ ndmspc_external_port if ndmspc_external_port | default('') }}{% else %}{{ ndmspc_scheme }}://{{ ndmspc_domain }}{% endif %}"
 ndmspc_external_port: "8009"
-# Autoscaling of the main ndmspc service. The main service is always kept
-# running (ndmspc_min_scale defaults to 1): it serves the webpage for all
-# users, so it must never scale to zero. On the kourier ingress (no service
-# split, see ndmspc_ws_enabled below) it also carries the WebSockets, where
-# containerConcurrency 1 gives each user their own pod.
+# The entry Knative Service serves the webpage, the API and the /ws WebSockets,
+# plus the ClusterDomainClaim / DomainMapping for the public hostname. With
+# ndmspc_room_router_enabled the entry is the room router instead (see below).
+ndmspc_service_name: "ndmspc-ngnt-web"
+# --- Room router (one Knative Service per room) -----------------------------
+# The router is the always-on entry Service (it replaces the ngnt Service as the
+# DomainMapping target). It runs the room-management macro (httpRoom.C), creates
+# one Knative Service per room on demand, and writes one HTTPRoute per room
+# matching ?<ndmspc_room_param>=<id> that points straight at that room's
+# revision Service — so steady-state traffic goes gateway -> room and never
+# touches the router. Requires the istio/gateway-api ingress (it writes
+# HTTPRoutes).
+ndmspc_room_router_enabled: false
+ndmspc_room_router_name: "ndmspc-room-router"
+# The router runs the image's own CMD; rooms are opt-in in the server, so the
+# router container is given NDMSPC_ROOMS=true (which makes ndmspc-server load
+# macros/builtin/httpRoom.C). No command/args override is needed — and if you
+# ever add one, set BOTH: the image's ENTRYPOINT is tini, so overriding args
+# WITHOUT a command makes tini try to exec the first arg and the container dies
+# ("exec start failed").
+# ndmspc_room_router_command: ["/bin/bash", "-c"]
+# ndmspc_room_router_args: ["ndmspc-server start ngnt --rooms true --html /usr/share/ndmspc/ndmspc-ui"]
+ndmspc_room_router_min_scale: "1"
+ndmspc_room_router_max_scale: "1"
+ndmspc_room_router_service_account: "ndmspc-room-router"
+# Room skeleton (ConfigMap) the router clones so the role stays the single
+# source of truth for the room shape (image, env, autoscaling, securityContext).
+ndmspc_room_skeleton_name: "ndmspc-room-skeleton"
+# Room identity + lifecycle.
+ndmspc_room_prefix: "ndmspc-room-"
+ndmspc_room_param: "room"
+ndmspc_room_idle_ttl: "1h"
+# Predefined maximum concurrent requests a single room pod accepts, written into
+# the room skeleton as BOTH containerConcurrency (hard ceiling) and the
+# autoscaler target: one room is one instance (max-scale 1), so its pod has to
+# hold all of the room's members.
+ndmspc_room_max_connections: "100"
+# Entry Service: the room router in router mode, otherwise the ngnt server.
+ndmspc_entry_service_name: "{{ ndmspc_room_router_name if ndmspc_room_router_enabled | bool else ndmspc_service_name }}"
+# Full list of deployed Services (used to wait for / verify each one).
+ndmspc_services: "{{ [ndmspc_entry_service_name] }}"
+# Autoscaling. The entry service is always kept running (min-scale >= 1): it
+# serves the webpage (and, in router mode, is the room entry point).
 ndmspc_min_scale: "1"
 ndmspc_max_scale: "10"
 ndmspc_target: "1"
@@ -55,49 +92,10 @@ ndmspc_scale_to_zero_pod_retention_period: "0s"
 # enabled automatically when the knative ingress is kourier. Override with
 # -e ndmspc_disable_http2=false if you don't need WebSocket support.
 ndmspc_disable_http2: "{{ (knative_ingress | default('kourier')) == 'kourier' }}"
-# Main service container concurrency: how many concurrent requests one pod
-# accepts. When the deployment is split (ndmspc_ws_enabled) the main service
-# only serves the page, so the single always-on pod can accept many parallel
-# requests (ndmspc_web_container_concurrency, default 100). Without the split
-# (kourier) the main service also carries one WebSocket per user, so
-# containerConcurrency must stay 1 to keep one pod per user.
+# Container concurrency: how many concurrent requests one entry pod accepts.
+# Rooms have their own ceiling (ndmspc_room_max_connections, in the skeleton).
 ndmspc_web_container_concurrency: "100"
-ndmspc_container_concurrency: "{{ ndmspc_web_container_concurrency if ndmspc_ws_enabled | bool else '1' }}"
-# Name of the main Knative Service and the full list of deployed Services
-# (used to wait for / verify each one).
-ndmspc_service_name: "ndmspc-ngnt-web"
-ndmspc_services: "{{ [ndmspc_service_name] + ([ndmspc_ws_name] if ndmspc_ws_enabled | bool else []) }}"
-# Second ("ws") Knative Service for per-user WebSocket isolation, plus the
-# HTTPRoute that sends /ws traffic to it. Enabled only on the istio/gateway-api
-# ingress (CERN, or kind/minikube with knative_ingress=istio). Kourier cannot
-# split one hostname across two services, so there the single main service
-# serves page + sockets (concurrency 1 = one pod per user).
-#
-# Routing note (istio/net-gateway-api): the public DomainMapping routes the
-# whole host through knative-local-gateway to the main Service, so a second
-# Service on the same host needs its own HTTPRoute. That route cannot target
-# the ws Knative Service by name (its Service is an ExternalName alias to
-# knative-local-gateway with no endpoints); it must pin the ws Service's
-# current *revision* Service and add the Knative-Serving-Namespace /
-# Knative-Serving-Revision headers so the activator routes and scales it.
-# The revision name is resolved from the ws Service status after every apply
-# (see ndmspc_ws_route_manifest_path / install + apply tasks).
-ndmspc_ws_enabled: "{{ (knative_ingress | default('kourier')) == 'istio' }}"
-ndmspc_ws_name: "ndmspc-ws-service"
-ndmspc_ws_route_name: "ndmspc-ws-route"
-ndmspc_ws_path: "/ws"
-# One WebSocket per pod: containerConcurrency 1 makes the autoscaler give each
-# concurrent user connection its own instance, so users never share a server.
-# (Future "rooms" = a group sharing one instance will need a higher concurrency
-# target and app-level routing, not this deployment layout.)
-ndmspc_ws_container_concurrency: "1"
-ndmspc_ws_min_scale: "0"
-ndmspc_ws_max_scale: "10"
-ndmspc_ws_target: "1"
-ndmspc_ws_target_utilization_percentage: "100"
-ndmspc_ws_window: "6s"
-ndmspc_ws_scale_down_delay: "0s"
-ndmspc_ws_scale_to_zero_pod_retention_period: "0s"
+ndmspc_container_concurrency: "{{ ndmspc_web_container_concurrency }}"
 # Custom command/args override (when unset, the image's built-in entrypoint
 # runs). Warning: overriding args without command can break the image's
 # entrypoint wrapper — set BOTH if you override.

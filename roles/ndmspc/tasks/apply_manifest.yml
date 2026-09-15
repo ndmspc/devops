@@ -1,8 +1,8 @@
 ---
 # Lightweight --tags apply: re-render and apply the ndmspc manifest with the
-# current variables (e.g. a new ndmspc_image, domain, autoscaling), then wait
-# for the Knative Service to be Ready again. The Service is updated in place
-# (Knative rolls a new revision); it is never removed or recreated here.
+# current variables (e.g. a new ndmspc_image, domain, autoscaling, room mode),
+# then wait for the Knative Service to be Ready again. The Service is updated in
+# place (Knative rolls a new revision); it is never removed or recreated here.
 - name: "Apply the ndmspc Knative service"
   tags:
     - install
@@ -21,11 +21,51 @@
         - with_cluster != "kind" and with_cluster != "minikube"
         - ndmspc_domain | default('') | length == 0
 
+    - name: "Fail when the room router is enabled without an istio (gateway-api) ingress"
+      # The router writes HTTPRoutes at runtime; that needs net-gateway-api.
+      ansible.builtin.fail:
+        msg: >
+          ndmspc_room_router_enabled requires knative_ingress=istio (the router
+          creates HTTPRoutes). with_ndmspc=true forces istio, so this only
+          triggers if you overrode knative_ingress.
+      when:
+        - ndmspc_room_router_enabled | bool
+        - (knative_ingress | default('kourier')) != 'istio'
+
     - name: "Ensure {{ ndmspc_cluster_dir }} exists"
       ansible.builtin.file:
         path: "{{ ndmspc_cluster_dir }}"
         state: directory
         mode: "0755"
+
+    - name: "Render ndmspc room router RBAC manifest"
+      # Applied before the entry Service so its ServiceAccount exists first.
+      ansible.builtin.template:
+        src: ndmspc-room-rbac.yaml.j2
+        dest: "{{ ndmspc_room_rbac_manifest_path }}"
+        mode: "0644"
+      when: ndmspc_room_router_enabled | bool
+
+    - name: "Apply ndmspc room router RBAC manifest"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} apply -f {{ ndmspc_room_rbac_manifest_path }}
+      register: ndmspc_room_rbac_apply_result
+      changed_when: true
+      when: ndmspc_room_router_enabled | bool
+
+    - name: "Render ndmspc room skeleton manifest"
+      ansible.builtin.template:
+        src: ndmspc-room-skeleton.yaml.j2
+        dest: "{{ ndmspc_room_skeleton_manifest_path }}"
+        mode: "0644"
+      when: ndmspc_room_router_enabled | bool
+
+    - name: "Apply ndmspc room skeleton manifest"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} apply -f {{ ndmspc_room_skeleton_manifest_path }}
+      register: ndmspc_room_skeleton_apply_result
+      changed_when: true
+      when: ndmspc_room_router_enabled | bool
 
     - name: "Render ndmspc manifest"
       ansible.builtin.template:
@@ -78,38 +118,15 @@
           'kubectl get revisions -n default', fix and re-run.
       when: ndmspc_ready_result.rc != 0
 
-    - name: "Resolve current ws revision"
-      # The /ws HTTPRoute pins the ws Service's current revision Service (its
-      # own Service is an ExternalName alias with no endpoints). Resolve the
-      # name now that the ws Service is Ready again.
-      ansible.builtin.command: >
-        {{ kubectl_binary }} get service.serving.knative.dev {{ ndmspc_ws_name }}
-        -n default -o jsonpath='{.status.latestReadyRevisionName}'
-      register: ndmspc_ws_revision_result
-      changed_when: false
-      when: ndmspc_ws_enabled | bool
-
-    - name: "Render ndmspc ws HTTPRoute manifest"
-      ansible.builtin.template:
-        src: ndmspc-ws-route.yaml.j2
-        dest: "{{ ndmspc_ws_route_manifest_path }}"
-        mode: "0644"
-      vars:
-        ndmspc_ws_revision: "{{ ndmspc_ws_revision_result.stdout }}"
-      when: ndmspc_ws_enabled | bool
-
-    - name: "Apply ndmspc ws HTTPRoute manifest"
-      ansible.builtin.command: >
-        {{ kubectl_binary }} apply -f {{ ndmspc_ws_route_manifest_path }}
-      register: ndmspc_ws_route_apply_result
-      changed_when: true
-      when: ndmspc_ws_enabled | bool
-
     - name: "Print ndmspc external URL"
       ansible.builtin.debug:
         msg: "ndmspc is available at {{ ndmspc_external_url }}"
 
     - name: "Print ndmspc websocket endpoint"
       ansible.builtin.debug:
-        msg: "ndmspc websocket endpoint is {{ ndmspc_external_url }}{{ ndmspc_ws_path }}"
-      when: ndmspc_ws_enabled | bool
+        msg: "ndmspc websocket endpoint is {{ ndmspc_external_url }}/ws"
+
+    - name: "Print ndmspc room entry point"
+      ansible.builtin.debug:
+        msg: "ndmspc rooms: {{ ndmspc_external_url }}/?{{ ndmspc_room_param }}=<id>"
+      when: ndmspc_room_router_enabled | bool

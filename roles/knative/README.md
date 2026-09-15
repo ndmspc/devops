@@ -102,6 +102,28 @@ kubectl get svc knative-local-gateway -n istio-system \
 # should print: http  (not http2)
 ```
 
+## Local container registry (kind/minikube)
+
+Knative resolves an image tag to a digest from the controller (in the
+`knative-serving` namespace). A registry that only exists as `localhost` on the
+node — the kind/minikube local registry — is not reachable from there, so a
+revision referencing e.g. `localhost:5001/ndmspc/base:tag` fails with:
+
+```
+Unable to fetch image "localhost:5001/...": failed to resolve image to digest:
+Get "http://localhost:5001/v2/": dial tcp [::1]:5001: connect: connection refused
+```
+
+The role therefore patches `configmap/config-deployment` with
+`registries-skipping-tag-resolving: localhost:<knative_local_registry_port>`
+(`tasks/registry.yml`, shared by the install and `--tags apply` paths), so the
+tag is left unresolved and the kubelet pulls it through containerd's repository
+config. It is enabled automatically on kind/minikube (or with `with_registry`),
+and disabled when `knative_skip_tag_resolving_registries` is empty.
+
+Note this only fixes tag resolution; the node still has to be able to pull the
+image (kind wires `localhost:<port>` to the registry container itself).
+
 ## Role variables
 
 | Variable | Default | Description |
@@ -114,6 +136,9 @@ kubectl get svc knative-local-gateway -n istio-system \
 | `knative_revision_idle_timeout_seconds` | `0` | Idle timeout for open connections; `0` = never idle-timeout (keeps WebSockets open) |
 | `knative_revision_response_start_timeout_seconds` | `300` | Max time to wait for the first response bytes |
 | `knative_max_revision_timeout_seconds` | `600` | Ceiling for `revision-timeout-seconds` |
+| `knative_local_registry_port` | `registry_port` or `5001` | Port of the node-local container registry |
+| `knative_local_registry_skip_tag_resolving` | auto (`true` for kind/minikube, or `with_registry`) | Whether to skip image-tag resolution for the local registry |
+| `knative_skip_tag_resolving_registries` | `localhost:<port>` on local clusters, empty otherwise | Value of `config-deployment` `registries-skipping-tag-resolving` (empty disables the patch) |
 | `knative_eventing_enabled` | `false` | Install Knative Eventing |
 | `knative_channel` | `in-memory` | Eventing channel: `in-memory` or `kafka` |
 
@@ -123,7 +148,8 @@ kubectl get svc knative-local-gateway -n istio-system \
 - `apply` — re-apply the gateway TLS/issuer only (`gateway_tls.yml`): re-renders
   the knative-gateway with the current `istio_gateway_https` /
   `istio_gateway_cert_issuer`, recreates the Certificate when the issuer
-  changed, and waits for it — no downloads, no reinstall, no DNS ask-loop
+  changed, and waits for it — no downloads, no reinstall, no DNS ask-loop. It
+  also re-applies the local-registry tag-resolution patch (`registry.yml`).
 - `clean` — remove (incl. the knative gateway resources when `knative_ingress:
   istio`, before any istio uninstall)
 - `verify` — check components
