@@ -39,6 +39,9 @@ config_export_keys:
   - ndmspc_room_param
   - ndmspc_room_prefix
   - ndmspc_room_idle_ttl
+  - ndmspc_room_router_ws
+  - ndmspc_rooms_restore_enabled
+  - ndmspc_rooms_restore_file
 config_export_defaults:
   with_cluster: ""
   with_knative: false
@@ -53,7 +56,7 @@ config_export_defaults:
   with_https: "{{ with_cluster == 'cern' }}"
   istio_gateway_cert_issuer: "letsencrypt-staging"
   certmanager_email: ""
-  ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:v1.4.0-rc5"
+  ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:next"
   ndmspc_log_level: "DEBUG"
   ndmspc_vite_api_servers: "Prod|{{ ndmspc_external_url }}/api,Devel|http://localhost:8080/api"
   ndmspc_external_port: "8009"
@@ -66,3 +69,8 @@ config_export_defaults:
   ndmspc_room_param: "room"
   ndmspc_room_prefix: "ndmspc-room-"
   ndmspc_room_idle_ttl: "1h"
+  ndmspc_room_router_ws: true
+  ndmspc_rooms_restore_enabled: false
+  # "" is the role's own "unset" value - it means the backup committed next to the role - so
+  # a file left to the role is not exported and any path passed with -e is.
+  ndmspc_rooms_restore_file: ""

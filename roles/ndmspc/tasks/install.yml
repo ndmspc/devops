@@ -119,7 +119,15 @@
 
     - name: "Print ndmspc websocket endpoint"
       ansible.builtin.debug:
-        msg: "ndmspc websocket endpoint is {{ ndmspc_external_url }}/ws"
+        msg: "ndmspc websocket endpoint is {{ ndmspc_external_url | regex_replace('^http', 'ws') }}/ws/root.websocket"
+      when: not (ndmspc_room_router_enabled | bool)
+
+    - name: "Print ndmspc room websocket endpoint"
+      ansible.builtin.debug:
+        msg: >-
+          ndmspc room websocket endpoint is {{ ndmspc_external_url | regex_replace('^http', 'ws') }}/ws/root.websocket?{{ ndmspc_room_param }}=<id>
+          (open the room first - a room is served by its own pod, so the router refuses a websocket that names no room)
+      when: ndmspc_room_router_enabled | bool
 
     - name: "Print ndmspc room entry point"
       ansible.builtin.debug:

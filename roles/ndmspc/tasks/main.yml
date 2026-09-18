@@ -29,3 +29,29 @@
     file: verify.yml
   tags:
     - verify
+
+- name: "Backup ndmspc rooms (lightweight --tags backup path)"
+  # Exports the rooms and their sessions to ndmspc_room_backup_path. Guarded on
+  # ansible_run_tags so a full run does not export rooms nobody asked about.
+  ansible.builtin.include_tasks:
+    file: backup_rooms.yml
+  when: ansible_run_tags is defined and "backup" in ansible_run_tags
+  tags:
+    - backup
+
+- name: "Restore ndmspc rooms (opt-in)"
+  # Never implicit: ndmspc_rooms_restore_enabled is the opt-in (and restore_rooms.yml fails
+  # with an actionable message when it is missing). It carries the install/init/apply tags so
+  # a deployment can come up with its rooms from ndmspc_rooms_restore_file, and the restore
+  # tag to (re)run a restore on its own. Creating is all it does - a room that exists, or has
+  # a session, is left alone - so running it during an install is safe.
+  ansible.builtin.include_tasks:
+    file: restore_rooms.yml
+  when: >-
+    (ansible_run_tags is defined and "restore" in ansible_run_tags)
+    or (ndmspc_rooms_restore_enabled | bool)
+  tags:
+    - restore
+    - install
+    - init
+    - apply

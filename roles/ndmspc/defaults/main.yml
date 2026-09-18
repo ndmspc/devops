@@ -9,10 +9,8 @@ ndmspc_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-ngnt.yaml"
 ndmspc_room_rbac_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-room-rbac.yaml"
 ndmspc_room_skeleton_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-room-skeleton.yaml"
 # Container image. The image's built-in entrypoint already runs the server
-# (ndmspc-server start ngnt by default), so no command/args are set unless
-# overridden below.
-ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:v1.4.0-rc5"
-# ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:next"
+# (ndmspc-server), so no command/args are set unless overridden below.
+ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:next"
 ndmspc_log_level: "DEBUG"
 # VITE_NDMSPC_API_SERVERS injected into the entry container: the | separated
 # server list the ngnt web frontend offers. "Prod" points at this deployment's
@@ -41,25 +39,35 @@ ndmspc_external_port: "8009"
 ndmspc_service_name: "ndmspc-ngnt-web"
 # --- Room router (one Knative Service per room) -----------------------------
 # The router is the always-on entry Service (it replaces the ngnt Service as the
-# DomainMapping target). It runs the room-management macro (httpRoom.C), creates
-# one Knative Service per room on demand, and writes one HTTPRoute per room
+# DomainMapping target). It runs the room router (Ndmspc::NRoomRouter,
+# http/room/NRoomRouter.cxx in the ndmspc repo), creates one Knative Service per room on
+# demand, and writes one HTTPRoute per room
 # matching ?<ndmspc_room_param>=<id> that points straight at that room's
 # revision Service — so steady-state traffic goes gateway -> room and never
 # touches the router. Requires the istio/gateway-api ingress (it writes
 # HTTPRoutes).
 ndmspc_room_router_enabled: false
-ndmspc_room_router_name: "ndmspc-room-router"
+# The router's own Service name. Deliberately OUTSIDE the room prefix below: rooms are named
+# <ndmspc_room_prefix><id>, so a router called ndmspc-room-<something> would be a name a room can
+# ask for (the room id "router" resolves to ndmspc-room-router). Keep this name, and
+# ndmspc_room_router_service_account, from starting with ndmspc_room_prefix.
+ndmspc_room_router_name: "ndmspc-router"
 # The router runs the image's own CMD; rooms are opt-in in the server, so the
-# router container is given NDMSPC_ROOMS=true (which makes ndmspc-server load
-# macros/builtin/httpRoom.C). No command/args override is needed — and if you
+# router container is given NDMSPC_ROOMS=true (which makes ndmspc-server register
+# the room router). No command/args override is needed — and if you
 # ever add one, set BOTH: the image's ENTRYPOINT is tini, so overriding args
-# WITHOUT a command makes tini try to exec the first arg and the container dies
-# ("exec start failed").
+# WITHOUT a command makes tini try to exec the first arg (e.g. "-m") and the
+# container dies ("exec -m failed").
 # ndmspc_room_router_command: ["/bin/bash", "-c"]
-# ndmspc_room_router_args: ["ndmspc-server start ngnt --rooms true --html /usr/share/ndmspc/ndmspc-ui"]
+# ndmspc_room_router_args: ["ndmspc-server --rooms true --html /usr/share/ndmspc/ndmspc-ui"]
 ndmspc_room_router_min_scale: "1"
 ndmspc_room_router_max_scale: "1"
-ndmspc_room_router_service_account: "ndmspc-room-router"
+ndmspc_room_router_service_account: "ndmspc-router"
+# Serve the WebSocket endpoint on the router. On by default, but a deployment whose
+# clients only talk HTTP to the entry service (scripts, the UI) can turn it off: with
+# NDMSPC_WS=false the router serves no websocket at all, and room clients are unaffected
+# (a connection naming a room is routed to that room's own pod by the gateway).
+ndmspc_room_router_ws: true
 # Room skeleton (ConfigMap) the router clones so the role stays the single
 # source of truth for the room shape (image, env, autoscaling, securityContext).
 ndmspc_room_skeleton_name: "ndmspc-room-skeleton"
@@ -67,6 +75,28 @@ ndmspc_room_skeleton_name: "ndmspc-room-skeleton"
 ndmspc_room_prefix: "ndmspc-room-"
 ndmspc_room_param: "room"
 ndmspc_room_idle_ttl: "1h"
+# --- Room backup / restore (file-based) -------------------------------------
+# The router's room/backup exports every room it tracks plus its session (which file was
+# open, its navigator and its drill-down - no ROOT data) as one JSON document, and
+# room/restore ensures every room in such a document and replays its session.
+# ndmspc_room_backup_path mirrors the rendered manifests: that is where --tags backup
+# writes the document. Commit it as roles/ndmspc/files/ndmspc-rooms.json to make it this
+# deployment's restore point, which --tags restore replays.
+ndmspc_room_backup_path: "{{ ndmspc_cluster_dir }}/ndmspc-rooms.json"
+# Restoring creates rooms, so it is never implicit: set this to run a restore on
+# --tags restore, and to make install/init/apply (and a full run) bring the rooms back from
+# ndmspc_rooms_restore_file. Runs of --tags backup do not restore.
+ndmspc_rooms_restore_enabled: false
+# The document a restore replays. Empty means the backup committed next to this role
+# (files/ndmspc-rooms.json). Deliberately not spelled out as {{ role_path }}/... here: the
+# value is also exported to the configuration snapshot (config role), and role_path resolves
+# against whichever role reads it, so a play-level export of it would point at the wrong
+# role. The task resolves the empty value itself. Point it anywhere
+# (-e ndmspc_rooms_restore_file=/tmp/rooms.json) to initialise a deployment from an exported
+# file; a path must be absolute, since nothing resolves relative names against files/.
+ndmspc_rooms_restore_file: ""
+# A restore ensures each room and waits for its revision, so it can take ~45s per room.
+ndmspc_rooms_restore_timeout: 600
 # Predefined maximum concurrent requests a single room pod accepts, written into
 # the room skeleton as BOTH containerConcurrency (hard ceiling) and the
 # autoscaler target: one room is one instance (max-scale 1), so its pod has to
@@ -100,4 +130,4 @@ ndmspc_container_concurrency: "{{ ndmspc_web_container_concurrency }}"
 # runs). Warning: overriding args without command can break the image's
 # entrypoint wrapper — set BOTH if you override.
 # ndmspc_command: ["ndmspc-server"]
-# ndmspc_args: ["start", "ngnt", "-m", "/usr/share/ndmspc/macros/builtin/httpNgntBase.C,/usr/share/ndmspc/macros/builtin/httpNgnt.C"]
+# ndmspc_args: ["-m", "/usr/share/ndmspc/macros/builtin/httpNgntBase.C,/usr/share/ndmspc/macros/builtin/httpNgnt.C"]

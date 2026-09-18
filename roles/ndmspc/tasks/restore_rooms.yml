@@ -1,0 +1,91 @@
+---
+# Room restore: ensure every room in a previously exported document and replay its session.
+#
+# Opt-in (ndmspc_rooms_restore_enabled): a restore creates rooms, so it is never implicit.
+# It runs on --tags restore, and - once enabled - as part of install/init/apply and a full
+# run, so a deployment can come up with its rooms from ndmspc_rooms_restore_file. It is
+# additive and convergent: rooms not named in the document are untouched, nothing is
+# deleted, and a room that already has a file open is left alone, so re-running it is safe.
+# Each room is created and waits for its revision to be ready, so restoring many rooms takes
+# minutes.
+- name: "Restore ndmspc rooms"
+  tags:
+    - restore
+    - install
+    - init
+    - apply
+  vars:
+    # "" means the backup committed next to this role; resolved here so the default, an
+    # exported configuration value and an explicit -e path all become one path.
+    ndmspc_rooms_restore_file_resolved: >-
+      {{ (ndmspc_rooms_restore_file | default('', true) | trim | length > 0)
+         | ternary(ndmspc_rooms_restore_file, role_path ~ '/files/ndmspc-rooms.json') }}
+  block:
+    - name: "Fail when the room router is not enabled"
+      ansible.builtin.fail:
+        msg: >
+          --tags restore creates the rooms of the room router, but
+          ndmspc_room_router_enabled is false. Pass -e ndmspc_room_router_enabled=true (as the
+          install does) or drop the tag.
+      when: not (ndmspc_room_router_enabled | bool)
+
+    - name: "Fail when the restore is not confirmed"
+      # A restore creates rooms, so it is never implicit: the flag is the confirmation.
+      ansible.builtin.fail:
+        msg: >
+          Room restore is not enabled. Pass -e ndmspc_rooms_restore_enabled=true to confirm
+          that the rooms in {{ ndmspc_rooms_restore_file_resolved }} should be created.
+      when: not (ndmspc_rooms_restore_enabled | bool)
+
+    - name: "Check the room restore file"
+      ansible.builtin.stat:
+        path: "{{ ndmspc_rooms_restore_file_resolved }}"
+      register: ndmspc_rooms_restore_stat
+
+    - name: "Fail when there is no room backup to restore"
+      ansible.builtin.fail:
+        msg: >
+          No room backup found at {{ ndmspc_rooms_restore_file_resolved }}. Produce one with
+          'ansible-playbook playbooks/local.yml --tags backup ...' and commit it as
+          roles/ndmspc/files/ndmspc-rooms.json, or point ndmspc_rooms_restore_file at an
+          existing document.
+      when: not ndmspc_rooms_restore_stat.stat.exists
+
+    - name: "Restore the rooms and their sessions"
+      # One request: the router creates (or rolls) each room, waits for it and replays its
+      # session, reporting per-room failures instead of aborting the whole restore.
+      ansible.builtin.uri:
+        url: "{{ ndmspc_external_url }}/api/room/restore"
+        method: POST
+        body: "{{ lookup('file', ndmspc_rooms_restore_file_resolved) }}"
+        headers:
+          Content-Type: application/json
+        return_content: true
+        status_code: 200
+        timeout: "{{ ndmspc_rooms_restore_timeout }}"
+      register: ndmspc_rooms_restore_result
+      changed_when: false
+
+    - name: "Read the room restore reply"
+      ansible.builtin.set_fact:
+        ndmspc_rooms_restore_reply: "{{ ndmspc_rooms_restore_result.content | from_json }}"
+
+    - name: "Fail when the router refused the document"
+      ansible.builtin.fail:
+        msg: "room/restore failed: {{ ndmspc_rooms_restore_reply.error | default('no payload') }}"
+      when: ndmspc_rooms_restore_reply.result | default('failure') != 'success'
+
+    - name: "Print the restored rooms"
+      ansible.builtin.debug:
+        msg: >
+          restored {{ ndmspc_rooms_restore_reply.payload.restored | default([]) | length }} room(s):
+          {{ ndmspc_rooms_restore_reply.payload.restored | default([]) | map(attribute='room') | list }}
+      when: (ndmspc_rooms_restore_reply.payload.restored | default([]) | length) > 0
+
+    - name: "Fail when a room could not be restored"
+      ansible.builtin.fail:
+        msg: >
+          {{ ndmspc_rooms_restore_reply.payload.failed | length }} room(s) did not come back:
+          {{ ndmspc_rooms_restore_reply.payload.failed }}. Inspect with
+          'kubectl get ksvc,httproute -n default -l ndmspc.io/room'.
+      when: (ndmspc_rooms_restore_reply.payload.failed | default([]) | length) > 0
