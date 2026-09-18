@@ -1,0 +1,84 @@
+{
+    "createdAt": 1789560053,
+    "rooms": [
+        {
+            "lastSeen": 1789560011,
+            "name": "ndmspc-room-bkp",
+            "revision": "ndmspc-room-bkp-00001",
+            "room": "bkp",
+            "snapshot": {
+                "actions": [
+                    {
+                        "in": {
+                            "file": "NBinnings01Gaus.root"
+                        },
+                        "name": "ngnt/open"
+                    },
+                    {
+                        "in": {
+                            "binningName": "b0",
+                            "levels": [
+                                [
+                                    0,
+                                    1,
+                                    2
+                                ]
+                            ]
+                        },
+                        "name": "ngnt/reshape"
+                    }
+                ],
+                "at": 1789559914,
+                "file": "NBinnings01Gaus.root",
+                "point": [
+                    1
+                ],
+                "room": "bkp",
+                "v": 1
+            }
+        },
+        {
+            "lastSeen": 1789560011,
+            "name": "ndmspc-room-test",
+            "revision": "ndmspc-room-test-00011",
+            "room": "test",
+            "snapshot": {
+                "actions": [
+                    {
+                        "in": {
+                            "file": "NBinnings01Gaus.root"
+                        },
+                        "name": "ngnt/open"
+                    },
+                    {
+                        "in": {
+                            "binningName": "b0",
+                            "levels": [
+                                [
+                                    0,
+                                    1,
+                                    2
+                                ]
+                            ]
+                        },
+                        "name": "ngnt/reshape"
+                    }
+                ],
+                "at": 1789557849,
+                "file": "NBinnings01Gaus.root",
+                "point": [
+                    1
+                ],
+                "room": "test",
+                "v": 1
+            }
+        }
+    ],
+    "router": {
+        "namespace": "default",
+        "param": "room",
+        "prefix": "ndmspc-room-",
+        "ttl": 3600
+    },
+    "version": 1
+}

@@ -31,6 +31,13 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "watch"]
+  # Read the room pods. When the scheduler cannot place a room's pod, the pod is the
+  # only place the reason exists ("0/1 nodes are available: 1 Insufficient cpu"): with
+  # this, room/open reports code=no_capacity with the scheduler's own message within a
+  # second of seeing it, instead of a bare timeout that names no cause.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "patch"]

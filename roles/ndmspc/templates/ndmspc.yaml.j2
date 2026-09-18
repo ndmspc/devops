@@ -3,7 +3,7 @@
 #
 # Normally this is the ngnt server that serves the webpage, the API and the /ws
 # WebSockets. In room-router mode (ndmspc_room_router_enabled) it is the room
-# router (httpRoom.C): the always-on entry that creates one Knative Service per
+# router (NRoomRouter): the always-on entry that creates one Knative Service per
 # room plus an HTTPRoute per room matching ?<param>=<id>, so steady-state traffic
 # goes gateway -> room without touching the router.
 # Plus the ClusterDomainClaim / DomainMapping for the public hostname.
@@ -46,8 +46,8 @@ spec:
             # and expires idle rooms after the TTL.
             - name: NDMSPC_ROOM_NAMESPACE
               value: default
-            # Load the room router macro (httpRoom.C) instead of relying on the
-            # image's default macro list: rooms are opt-in in the server.
+            # Register the room router (Ndmspc::NRoomRouter): rooms are opt-in in
+            # the server.
             - name: NDMSPC_ROOMS
               value: "true"
             - name: NDMSPC_ROOM_PREFIX
@@ -60,6 +60,8 @@ spec:
               value: "{{ ndmspc_room_idle_ttl }}"
             - name: NDMSPC_ROOM_URL_BASE
               value: "{{ ndmspc_external_url }}"
+            - name: NDMSPC_WS
+              value: "{{ ndmspc_room_router_ws | bool | lower }}"
 {% elif ndmspc_vite_api_servers | default('') | length > 0 %}
             - name: VITE_NDMSPC_API_SERVERS
               value: "{{ ndmspc_vite_api_servers }}"

@@ -1,0 +1,64 @@
+---
+# Room backup (--tags backup): export the rooms and their sessions to one JSON file.
+#
+# The document holds the room set and each room's session - which file was open, its
+# navigator and its drill-down - and no ROOT data, so it stays small enough to keep in
+# version control. Commit it as roles/ndmspc/files/ndmspc-rooms.json to make it this
+# deployment's restore point (see restore_rooms.yml).
+- name: "Backup ndmspc rooms"
+  tags:
+    - backup
+  block:
+    - name: "Fail when the room router is not enabled"
+      # Fail rather than skip: the tag exists only for rooms, and a silent no-op would look
+      # like a successful backup.
+      ansible.builtin.fail:
+        msg: >
+          --tags backup exports the rooms of the room router, but
+          ndmspc_room_router_enabled is false. Pass -e ndmspc_room_router_enabled=true (as the
+          install does) or drop the tag.
+      when: not (ndmspc_room_router_enabled | bool)
+
+    - name: "Ensure the ndmspc cluster directory exists"
+      ansible.builtin.file:
+        path: "{{ ndmspc_cluster_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: "Export the rooms and their sessions"
+      # A plain GET with no side effects: exporting never wakes an idle room.
+      ansible.builtin.uri:
+        url: "{{ ndmspc_external_url }}/api/room/backup"
+        method: GET
+        return_content: true
+        status_code: 200
+      register: ndmspc_room_backup_result
+      retries: 3
+      delay: 5
+      until: ndmspc_room_backup_result.status | default(0) == 200
+      changed_when: false
+
+    - name: "Read the room backup reply"
+      ansible.builtin.set_fact:
+        ndmspc_room_backup_reply: "{{ ndmspc_room_backup_result.content | from_json }}"
+
+    - name: "Fail when the router did not export the rooms"
+      ansible.builtin.fail:
+        msg: >
+          room/backup failed: {{ ndmspc_room_backup_reply.error | default('no payload') }}.
+          Check that the entry Service is the room router
+          (ndmspc_room_router_enabled=true) and that {{ ndmspc_external_url }} answers.
+      when: ndmspc_room_backup_reply.result | default('failure') != 'success'
+
+    - name: "Write {{ ndmspc_room_backup_path }}"
+      ansible.builtin.copy:
+        content: "{{ ndmspc_room_backup_reply.payload | to_nice_json }}\n"
+        dest: "{{ ndmspc_room_backup_path }}"
+        mode: "0644"
+
+    - name: "Print the rooms that were exported"
+      ansible.builtin.debug:
+        msg: >
+          {{ ndmspc_room_backup_reply.payload.rooms | default([]) | length }} room(s) written to
+          {{ ndmspc_room_backup_path }}. Commit it as roles/ndmspc/files/ndmspc-rooms.json to make
+          it this deployment's restore point.
