@@ -213,18 +213,92 @@ ansible-playbook playbooks/local.yml --tags restore -e with_ndmspc=true \
   the run rather than half-restoring it.
 
   Both settings are exported to the run's configuration snapshot
-  (`config-<date>-<time>.yaml`), so `--tags apply -e @config-….yaml` replays the rooms too.
+  (`configs/history/config-<date>-<time>.yaml`), so
+  `--tags apply -e @configs/history/config-….yaml` replays the rooms too.
   Without the flag the snapshot carries neither key and an install is unchanged.
 - The tag names are shared with the `velero` role, whose restore tasks (which install
   velero first) also carry `restore`. That only affects a run with `-e with_velero=true`:
   there, `--tags restore` would do both. On a deployment without velero the tag touches
   rooms only.
 
+## Slurm jobs (with_slurm)
+
+The ndmspc image does **not** load the Slurm macro by default. Running the play with
+`-e with_slurm=true` makes the ndmspc role add `toolSlurm.C` to the server's `-m` list —
+for every **room** — by repeating the image's own CMD with the macro appended (the image
+ENTRYPOINT is tini, so args without command would make it exec `-m`). With the room router
+enabled the entry Service is the router, which loads no macro (a non-router entry server
+would need the same Slurm REST credentials as a room; use rooms instead).
+Without `with_slurm` nothing changes: no command/args are set and the image CMD runs
+unmodified. An explicit `ndmspc_command`/`ndmspc_args` also wins, and the role adds nothing.
+
+The macro submits over **REST** to slurmrestd (`slurm-restapi`, port `6820`, in the `slurm`
+namespace), identifying the request with the `X-SLURM-USER-NAME` / `X-SLURM-USER-TOKEN`
+headers. The role mints a JWT for the SlurmUser account (`ndmspc_slurm_rest_user`, `slurm`)
+on the controller and publishes it as the Secret `ndmspc-slurm-token`, which the room
+skeleton mounts at `/var/run/slurm/token`; the image gets these variables:
+
+| Env var | Value |
+| --- | --- |
+| `NDMSPC_SLURM_REST_URL` | `http://slurm-restapi.slurm:6820` |
+| `NDMSPC_SLURM_REST_USER` | `slurm` (→ `X-SLURM-USER-NAME`) |
+| `NDMSPC_SLURM_REST_TOKEN_FILE` | `/var/run/slurm/token` (→ `X-SLURM-USER-TOKEN`) |
+| `NDMSPC_SLURM_REST_VERSION` | unset, only set with `ndmspc_slurm_rest_version` (the macro negotiates the data_parser version against slurmrestd otherwise) |
+
+The submit action takes `partition`, `time`, `array` and `jobName` options; raw sbatch
+flags (`extra`) have no REST equivalent and are rejected. `NDMSPC_SLURM_RUN` (the job
+wrapper, default `/usr/bin/ndmspc-run`) still applies: the job runs that wrapper with the
+submitted `command`.
+
+`tasks/slurm_token.yml` mints the token on every `install`/`init`/`apply` run and fails early
+when `slurm-restapi` or the controller pod is missing, rather than deploying rooms whose
+Slurm calls all fail. The token is SlurmUser-equivalent — it is mounted as a file rather
+than exported as a variable, and anything that can read it can submit as `slurm` (so
+`default`, where the rooms run, is the trust boundary). `ndmspc_slurm_token_lifespan`
+defaults to `0`, i.e. a token that never expires — `0` is passed to `scontrol token`
+as the `infinite` keyword, which Slurm requires (it rejects `lifespan=0`); with a
+bounded lifespan a room's token lapses, so re-run `--tags apply` before it does.
+
+The submission **is** the SlurmUser account, so slurmctld resolves it from its own NSS (the
+`slurm` account exists in every image) and slurmd runs the resulting job as **uid 401** —
+whatever uid the room itself runs as. The room therefore stays on the image's `user` (uid
+1000, **gid 401** so files a job writes as 401 stay readable) and needs no `/etc/slurm`, no
+cluster key, no Slurm client and no sackd socket. The trade-offs: every job is accounted as
+`slurm` (no per-room attribution), and the identity is not the room's.
+
+Deploy the rooms on an image whose `toolSlurm.C` speaks REST **before** this shape reaches
+the cluster (`ndmspc_version` / `ndmspc_image`): the base image no longer ships a Slurm
+client, so a room on an older image would lose both the CLI path and `/etc/slurm`.
+
+A job's log is written on the compute node it ran on, so a room has no view of it: an
+earlier epilog-based log push (a `slurm/log` push endpoint plus a `slurm/output` read
+action) was removed and will be redone later.
+
+The **router** loads no Slurm macro, so it gets neither the token nor the REST variables.
+
+```bash
+# Submit: runs ndmspc-run <command> unless you pass "script" instead.
+curl -s -XPOST "$URL/api/slurm/submit?$PARAM" -H 'Content-Type: application/json' \
+  -d '{"command":"root -b -q myMacro.C","options":{"partition":"all","jobName":"fit"}}'
+# {"command":"sbatch --parsable --partition=all --job-name=fit /usr/bin/ndmspc-run '...'",
+#  "jobId":"42","output":"42\n","result":"success"}
+
+curl -s "$URL/api/slurm/jobs?$PARAM"                 # squeue --json   -> jobList
+# job detail/cancel take the id in the BODY (the query only carries the room):
+curl -s -XPOST -H 'Content-Type: application/json' -d '{"id":"42"}' "$URL/api/slurm/job?$PARAM"
+curl -s -XDELETE -H 'Content-Type: application/json' -d '{"id":"42"}' "$URL/api/slurm/job?$PARAM"
+curl -s "$URL/api/slurm/nodes?$PARAM"                # sinfo --json    -> nodes/partitions
+```
+
+`NDMSPC_SLURM_{SBATCH,SQUEUE,SCONTROL,SACCT,SCANCEL,SINFO}` override the binaries and
+`NDMSPC_SLURM_RUN` (default `/usr/bin/ndmspc-run`) the submitted command;
+`NDMSPC_SLURM_DEFAULT_PARTITION` (default `all`) is used when a request names no partition.
+
 ## Role variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `ndmspc_image` | `registry.gitlab.com/ndmspc/ndmspc/base:next` | Container image (its built-in entrypoint runs the server) |
+| `ndmspc_image` | `registry.gitlab.com/ndmspc/ndmspc/base:next` (or `:<ndmspc_version>` when that is set) | Container image (its built-in entrypoint runs the server). Setting `ndmspc_version` pins it and the Slurm worker image together (the CI publishes base and slurmd from the same tag) |
 | `ndmspc_log_level` | `DEBUG` | `NDMSPC_LOG_LEVEL` env |
 | `ndmspc_vite_api_servers` | `Prod|<external_url>/api,Devel|http://localhost:8080/api` | `VITE_NDMSPC_API_SERVERS` env; `Prod` tracks `ndmspc_external_url` with the `/api` path |
 | `ndmspc_domain` | `ndmspc.127.0.0.1.sslip.io` (kind/minikube), **required** on real clusters | Public domain (DomainMapping). On a real cluster (cern) you MUST pass it: `-e ndmspc_domain=...` |
@@ -252,6 +326,18 @@ ansible-playbook playbooks/local.yml --tags restore -e with_ndmspc=true \
 | `ndmspc_rooms_restore_timeout` | `600` | Seconds the restore request may take (≈45s per room) |
 | `ndmspc_disable_http2` | auto (`true` for kourier) | Add `kourier.knative.dev/disable-http2: "true"` (WebSocket compat). Kourier defaults to h2c which breaks `ws://`; set `false` to disable HTTP/1.1 forcing |
 | `ndmspc_command` / `ndmspc_args` | unset | Override container command/args (set BOTH; the image entrypoint expects them together) |
+| `ndmspc_http_slurm` | `false` (tracks `with_slurm`) | Load the Slurm macro `toolSlurm.C` in the rooms; set by `-e with_slurm=true` (see "Slurm jobs") |
+| `ndmspc_slurm_namespace` | `slurm` | Namespace the `slurm` role installed the Slinky chart into (source of the REST service and of the controller pod that mints the token) |
+| `ndmspc_slurm_rest_service` / `ndmspc_slurm_rest_port` | `slurm-restapi` / `6820` | slurmrestd Service the rooms submit to; confirm with `kubectl -n <namespace> get svc` and override if the chart names it differently |
+| `ndmspc_slurm_rest_url` | `http://<rest_service>.<namespace>:<port>` | `NDMSPC_SLURM_REST_URL` in the rooms |
+| `ndmspc_slurm_rest_version` | empty | Data_parser version to pin (`v0.0.45`), exported as `NDMSPC_SLURM_REST_VERSION`; empty makes the macro negotiate it (slurmrestd has no "latest" alias) |
+| `ndmspc_slurm_rest_user` | `slurm` | Account the rooms submit as (`SlurmUser`); the jobs run as its uid, 401 — `NDMSPC_SLURM_REST_USER` |
+| `ndmspc_slurm_controller_pod` | `slurm-controller-0` | Pod where `scontrol token` mints the token |
+| `ndmspc_slurm_token_secret` / `ndmspc_slurm_token_key` | `ndmspc-slurm-token` / `token` | Secret the role creates in this namespace; the room mounts it (SlurmUser-equivalent, so treat the namespace as the trust boundary) |
+| `ndmspc_slurm_token_mount_path` / `ndmspc_slurm_token_file` | `/var/run/slurm` / `/var/run/slurm/token` | Where the room mounts the token — `NDMSPC_SLURM_REST_TOKEN_FILE` |
+| `ndmspc_slurm_token_lifespan` | `0` | Seconds a minted token stays valid; `0` = never expires (sent to Slurm as `lifespan=infinite`). A bounded lifespan needs `--tags apply` before it lapses |
+| `ndmspc_room_runas_uid` / `ndmspc_room_runas_gid` | `1000` / `401` | Room container identity — the image's `user`, plus the Slurm group so files a job writes as uid 401 stay readable |
+| `ndmspc_macros_dir` / `ndmspc_html_dir` | `/usr/share/ndmspc/macros/tools` / `/usr/share/ndmspc/ndmspc-ui` | Paths used to rebuild the server command when the macro list is extended |
 
 ## Usage
 

@@ -2,11 +2,14 @@
 # Config snapshot written at the start of each run: contains only the
 # variables overridden via -e (diffed against the curated defaults below), so
 # it is a ready extra-vars file for later runs (-e @config_file). Default
-# location is the directory where ansible-playbook was executed (the PWD the
-# command was launched from - relative paths would otherwise resolve against
-# the playbook directory); the file name carries the run date and time.
-# Override with -e config_file=/path/to/config.yml; set to "" to disable.
-config_file: "{{ lookup('env', 'PWD') | default('.', true) }}/config-{{ ansible_facts.get('date_time', {}).get('date', 'snapshot') }}-{{ ansible_facts.get('date_time', {}).get('hour', '00') }}{{ ansible_facts.get('date_time', {}).get('minute', '00') }}{{ ansible_facts.get('date_time', {}).get('second', '00') }}.yaml"
+# location is configs/history/ under the directory where ansible-playbook was
+# executed (the PWD the command was launched from - relative paths would
+# otherwise resolve against the playbook directory, so running from the repo
+# root lands the snapshots next to the hand-written configs/*.yaml profiles);
+# the file name carries the run date and time, and the directory is created
+# when missing. Override with -e config_file=/path/to/config.yml; set to "" to
+# disable.
+config_file: "{{ lookup('env', 'PWD') | default('.', true) }}/configs/history/config-{{ ansible_facts.get('date_time', {}).get('date', 'snapshot') }}-{{ ansible_facts.get('date_time', {}).get('hour', '00') }}{{ ansible_facts.get('date_time', {}).get('minute', '00') }}{{ ansible_facts.get('date_time', {}).get('second', '00') }}.yaml"
 # Curated tunables exported to config_file - only keys whose value differs
 # from their default are written (i.e. what you overrode with -e). The
 # defaults mirror local.yml / role defaults: keep this in sync when adding
@@ -25,7 +28,11 @@ config_export_keys:
   - with_https
   - istio_gateway_cert_issuer
   - certmanager_email
-  - ndmspc_image
+  # ndmspc_image and slurm_slurmd_image are deliberately not exported: both derive
+  # from ndmspc_version (rooms run base:<version>, the Slurm compute nodes run the
+  # ndmspc worker slurmd:<version>), so exporting them would freeze one resolved
+  # image instead of recording the pin.
+  - ndmspc_version
   - ndmspc_log_level
   - ndmspc_vite_api_servers
   - ndmspc_domain
@@ -42,6 +49,24 @@ config_export_keys:
   - ndmspc_room_router_ws
   - ndmspc_rooms_restore_enabled
   - ndmspc_rooms_restore_file
+  - with_slurm
+  - slurm_chart_version
+  - slurm_operator_namespace
+  - slurm_namespace
+  - slurm_controller_persistence_enabled
+  - slurm_controller_storage_class
+  - slurm_login_enabled
+  - slurm_metrics_enabled
+  - slurm_metrics_install_prometheus
+  - slurm_accounting_enabled
+  - slurm_registry_login
+  - slurm_image_registry
+  - slurm_operator_image_registry
+  - slurm_alpine_image
+  - slurm_chart_repo
+  - slurm_charts_dir
+  - slurm_charts_ref
+  - slurm_component_image_tag
 config_export_defaults:
   with_cluster: ""
   with_knative: false
@@ -56,7 +81,7 @@ config_export_defaults:
   with_https: "{{ with_cluster == 'cern' }}"
   istio_gateway_cert_issuer: "letsencrypt-staging"
   certmanager_email: ""
-  ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:next"
+  ndmspc_version: ""
   ndmspc_log_level: "DEBUG"
   ndmspc_vite_api_servers: "Prod|{{ ndmspc_external_url }}/api,Devel|http://localhost:8080/api"
   ndmspc_external_port: "8009"
@@ -74,3 +99,21 @@ config_export_defaults:
   # "" is the role's own "unset" value - it means the backup committed next to the role - so
   # a file left to the role is not exported and any path passed with -e is.
   ndmspc_rooms_restore_file: ""
+  with_slurm: false
+  slurm_chart_version: ""
+  slurm_operator_namespace: "slinky"
+  slurm_namespace: "slurm"
+  slurm_controller_persistence_enabled: true
+  slurm_controller_storage_class: ""
+  slurm_login_enabled: false
+  slurm_metrics_enabled: false
+  slurm_metrics_install_prometheus: false
+  slurm_accounting_enabled: false
+  slurm_registry_login: false
+  slurm_image_registry: "registry.gitlab.com/ndmspc/devops"
+  slurm_operator_image_registry: "registry.gitlab.com/ndmspc/devops"
+  slurm_alpine_image: "registry.gitlab.com/ndmspc/devops/alpine"
+  slurm_chart_repo: "oci://registry.gitlab.com/ndmspc/devops/charts"
+  slurm_charts_dir: "{{ ndmspc_env_dir }}/{{ with_cluster | default('last-cluster') }}/slurm-charts"
+  slurm_charts_ref: "v1.2.2"
+  slurm_component_image_tag: ""

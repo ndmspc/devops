@@ -1,0 +1,25 @@
+---
+- name: "Log in to the chart registry"
+  tags:
+    - install
+    - init
+    - apply
+  block:
+    - name: "Fail early when registry login is enabled without credentials"
+      ansible.builtin.fail:
+        msg: >
+          slurm_registry_login is true but no credentials were found. Export
+          GHCR_USERNAME and GHCR_TOKEN (a GitHub PAT with read:packages), or set
+          slurm_registry_username / slurm_registry_password.
+      when: >-
+        (slurm_registry_username | length == 0) or
+        (slurm_registry_password | length == 0)
+
+    - name: "Log in to {{ slurm_registry_host }}"
+      ansible.builtin.command:
+        cmd: >-
+          {{ helm_binary }} registry login {{ slurm_registry_host }}
+          --username {{ slurm_registry_username }} --password-stdin
+        stdin: "{{ slurm_registry_password }}"
+      no_log: true
+      changed_when: true

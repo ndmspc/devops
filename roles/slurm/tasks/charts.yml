@@ -1,0 +1,86 @@
+---
+- name: "Vendor the Slinky chart sources"
+  tags:
+    - install
+    - init
+    - apply
+  block:
+    - name: "Create the cluster directory {{ ndmspc_cluster_dir }}"
+      ansible.builtin.file:
+        path: "{{ ndmspc_cluster_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: "Check whether the charts are already vendored"
+      ansible.builtin.stat:
+        path: "{{ slurm_charts_root }}/slurm"
+      register: slurm_charts_stat
+
+    - name: "Create the charts directory {{ slurm_charts_dir }}"
+      when: not slurm_charts_stat.stat.exists
+      ansible.builtin.file:
+        path: "{{ slurm_charts_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: "Download the chart sources ({{ slurm_charts_ref }})"
+      when: not slurm_charts_stat.stat.exists
+      ansible.builtin.get_url:
+        url: "{{ slurm_charts_archive_url }}"
+        dest: "{{ slurm_charts_archive_path }}"
+        mode: "0644"
+        validate_certs: "{{ slurm_charts_validate_certs }}"
+      register: slurm_charts_download_result
+      until: slurm_charts_download_result is succeeded
+      retries: "{{ slurm_helm_retries }}"
+      delay: "{{ slurm_helm_delay }}"
+
+    - name: "Extract the chart sources into {{ slurm_charts_dir }}"
+      # --strip-components=1 drops the '<repo>-<ref>/' top level directory, so
+      # the charts land in <slurm_charts_dir>/helm/<chart> regardless of the ref.
+      when: not slurm_charts_stat.stat.exists
+      ansible.builtin.unarchive:
+        src: "{{ slurm_charts_archive_path }}"
+        dest: "{{ slurm_charts_dir }}"
+        remote_src: true
+        extra_opts:
+          - "--strip-components=1"
+
+    - name: "Check the expected charts"
+      ansible.builtin.stat:
+        path: "{{ slurm_charts_root }}/{{ slurm_charts_expected_item }}"
+      loop:
+        - slurm-operator-crds
+        - slurm-operator
+        - slurm
+      loop_control:
+        loop_var: slurm_charts_expected_item
+      register: slurm_charts_expected_result
+
+    - name: "Fail when a chart is missing from {{ slurm_charts_root }}"
+      ansible.builtin.fail:
+        msg: >-
+          The vendored chart sources in {{ slurm_charts_root }} are incomplete:
+          {{ slurm_charts_expected_result.results
+             | rejectattr('stat.isdir', 'defined')
+             | map(attribute='item') | join(', ') }} missing. Remove
+          {{ slurm_charts_dir }} and re-run, or set slurm_charts_dir='' to use
+          the OCI charts, or point slurm_charts_archive_url at a mirror.
+      when: >-
+        slurm_charts_expected_result.results
+        | rejectattr('stat.isdir', 'defined') | list | length > 0
+
+    - name: "Vendor the slurm-operator-crds dependency"
+      # The slurm-operator chart declares a dependency on slurm-operator-crds
+      # (repository file://../slurm-operator-crds, condition crds.enabled) and helm
+      # refuses to install a chart whose declared dependencies are missing from
+      # charts/: 'found in Chart.yaml, but missing in charts/ directory'. 'helm
+      # dependency build' would hit the remote chart repositories, so drop the
+      # sibling chart into charts/ instead (fully offline). The dependency stays
+      # disabled (crds.enabled=false by default), so the CRDs remain owned by the
+      # separate slurm-operator-crds release.
+      ansible.builtin.copy:
+        src: "{{ slurm_charts_root }}/slurm-operator-crds"
+        dest: "{{ slurm_charts_root }}/slurm-operator/charts/"
+        remote_src: true
+        mode: preserve

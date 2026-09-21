@@ -1,0 +1,179 @@
+---
+- name: "Install the Slurm cluster"
+  tags:
+    - install
+    - init
+    - apply
+  block:
+    - name: "Check the Prometheus operator CRDs"
+      # The chart's ServiceMonitor needs monitoring.coreos.com/v1. Fail early
+      # (with a useful message) instead of letting the helm release fail when
+      # metrics are enabled but no Prometheus operator is present.
+      when:
+        - slurm_metrics_enabled | bool
+        - not (slurm_metrics_install_prometheus | bool)
+      kubernetes.core.k8s_info:
+        api_version: apiextensions.k8s.io/v1
+        kind: CustomResourceDefinition
+        name: servicemonitors.monitoring.coreos.com
+        kubeconfig: "{{ kubeconfig }}"
+      register: slurm_servicemonitor_crd_check
+
+    - name: "Fail when the Prometheus operator is missing"
+      when:
+        - slurm_metrics_enabled | bool
+        - not (slurm_metrics_install_prometheus | bool)
+        - slurm_servicemonitor_crd_check.resources | length == 0
+      ansible.builtin.fail:
+        msg: >
+          slurm_metrics_enabled is true but the Prometheus operator CRDs
+          (servicemonitors.monitoring.coreos.com) are not installed. Install
+          kube-prometheus-stack first (or re-run with
+          -e slurm_metrics_install_prometheus=true).
+      tags:
+        - install
+        - init
+        - apply
+
+    - name: "Fail early when login is enabled without an identity source"
+      when:
+        - slurm_login_enabled | bool
+        - slurm_login_sssd_conf | length == 0
+        - not (slurm_login_root_ssh_authorized_keys | length > 0 and slurm_login_root_ssh_authorized_keys is exists)
+      ansible.builtin.fail:
+        msg: >
+          slurm_login_enabled is true but neither slurm_login_sssd_conf nor
+          slurm_login_root_ssh_authorized_keys points at an existing file.
+          Provide an sssd.conf and/or a public key, e.g.
+          -e slurm_login_root_ssh_authorized_keys=$HOME/.ssh/id_ed25519.pub
+
+    - name: "Build the Slurm loginset values (enabled)"
+      when: slurm_login_enabled | bool
+      ansible.builtin.set_fact:
+        slurm_values_login: "{{ {'loginsets': {slurm_login_name: {'enabled': true}}} }}"
+
+    - name: "Add the login sssd configuration"
+      when:
+        - slurm_login_enabled | bool
+        - slurm_login_sssd_conf | length > 0
+      ansible.builtin.set_fact:
+        slurm_values_login: >-
+          {{ slurm_values_login
+             | combine({'loginsets': {slurm_login_name:
+                 {'sssdConf': lookup('ansible.builtin.file', slurm_login_sssd_conf)}}},
+               recursive=True, list_merge='replace') }}
+
+    - name: "Add the login root authorized key"
+      when:
+        - slurm_login_enabled | bool
+        - slurm_login_root_ssh_authorized_keys | length > 0
+        - slurm_login_root_ssh_authorized_keys is exists
+      ansible.builtin.set_fact:
+        slurm_values_login: >-
+          {{ slurm_values_login
+             | combine({'loginsets': {slurm_login_name:
+                 {'rootSshAuthorizedKeys': lookup('ansible.builtin.file', slurm_login_root_ssh_authorized_keys)}}},
+               recursive=True, list_merge='replace') }}
+
+    - name: "Build the Slurm chart values"
+      ansible.builtin.set_fact:
+        slurm_values: >-
+          {{ slurm_values_base
+             | combine(slurm_values_images, recursive=True, list_merge='replace')
+             | combine(slurm_values_login | default({}), recursive=True, list_merge='replace')
+             | combine(slurm_extra_values | default({}, true), recursive=True, list_merge='replace') }}
+      vars:
+        # Tag fragment: set on every Slurm component image only when a tag is
+        # requested (empty keeps each chart's own tag).
+        slurm_component_tag: >-
+          {{ ({'tag': slurm_component_image_tag}) if (slurm_component_image_tag | length > 0) else ({}) }}
+        slurm_slurmd_tag: >-
+          {{ ({'tag': slurm_slurmd_image_tag}) if (slurm_slurmd_image_tag | length > 0) else (slurm_component_tag) }}
+        slurm_values_images:
+          controller:
+            slurmctld:
+              image: "{{ ({'repository': slurm_image_registry ~ '/slurmctld'}) | combine(slurm_component_tag) }}"
+            reconfigure:
+              image: "{{ ({'repository': slurm_image_registry ~ '/slurmctld'}) | combine(slurm_component_tag) }}"
+            logfile:
+              image:
+                repository: "{{ slurm_alpine_image }}"
+          restapi:
+            slurmrestd:
+              image: "{{ ({'repository': slurm_image_registry ~ '/slurmrestd'}) | combine(slurm_component_tag) }}"
+          accounting:
+            slurmdbd:
+              image: "{{ ({'repository': slurm_image_registry ~ '/slurmdbd'}) | combine(slurm_component_tag) }}"
+          loginsetDefaults:
+            login:
+              image: "{{ ({'repository': slurm_image_registry ~ '/login'}) | combine(slurm_component_tag) }}"
+            initconf:
+              image:
+                repository: "{{ slurm_alpine_image }}"
+          nodesetDefaults:
+            slurmd:
+              image: "{{ ({'repository': slurm_slurmd_image_repository}) | combine(slurm_slurmd_tag) }}"
+            logfile:
+              image:
+                repository: "{{ slurm_alpine_image }}"
+        slurm_values_base:
+          nodesets: "{{ slurm_nodesets }}"
+          partitions: >-
+            {{ ({'all': {'enabled': true}}) if (slurm_partitions_all_enabled | bool) else ({}) }}
+          controller:
+            persistence: >-
+              {{ ({'enabled': slurm_controller_persistence_enabled | bool}
+                  | combine(({'storageClassName': slurm_controller_storage_class}) if (slurm_controller_storage_class | length > 0) else {})) }}
+            metrics: >-
+              {{ ({'enabled': true, 'serviceMonitor': {'enabled': slurm_metrics_service_monitor_enabled | bool}})
+                 if (slurm_metrics_enabled | bool) else ({'enabled': false}) }}
+          accounting:
+            enabled: "{{ slurm_accounting_enabled | bool }}"
+
+    - name: "Render the Slurm chart values"
+      ansible.builtin.template:
+        src: slurm-values.yaml.j2
+        dest: "{{ slurm_values_path }}"
+        mode: "0644"
+
+    - name: "Install the Slurm cluster {{ slurm_chart_version | default('latest', true) }}"
+      ansible.builtin.command: >
+        {{ helm_binary }} upgrade --install {{ slurm_release }}
+        {{ slurm_cluster_chart }}
+        --namespace {{ slurm_namespace }} --create-namespace
+        --values {{ slurm_values_path }}
+        {{ slurm_chart_version_arg }}
+        {{ slurm_extra_args }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: slurm_cluster_result
+      until: slurm_cluster_result.rc == 0
+      retries: "{{ slurm_helm_retries }}"
+      delay: "{{ slurm_helm_delay }}"
+      changed_when: true
+
+    - name: "Wait for the Slurm controller"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} --namespace {{ slurm_namespace }} rollout status
+        statefulset/slurm-controller --timeout=600s
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      changed_when: false
+
+    - name: "Wait for the Slurm accounting"
+      when: slurm_accounting_enabled | bool
+      ansible.builtin.command: >
+        {{ kubectl_binary }} --namespace {{ slurm_namespace }} rollout status
+        statefulset/slurm-accounting --timeout=600s
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      changed_when: false
+
+    - name: "Wait for the Slurm login"
+      when: slurm_login_enabled | bool
+      ansible.builtin.command: >
+        {{ kubectl_binary }} --namespace {{ slurm_namespace }} rollout status
+        deployment/slurm-login-{{ slurm_login_name }} --timeout=600s
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      changed_when: false

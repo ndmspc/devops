@@ -10,7 +10,10 @@ ndmspc_room_rbac_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-room-rbac.yaml"
 ndmspc_room_skeleton_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-room-skeleton.yaml"
 # Container image. The image's built-in entrypoint already runs the server
 # (ndmspc-server), so no command/args are set unless overridden below.
-ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:next"
+# It follows ndmspc_version when a deployment pins one - the Slurm worker image is
+# pinned to the same tag (see the slurm role's slurm_slurmd_image) - so both ndmspc
+# images move together; 'next' otherwise.
+ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:{{ ndmspc_version | default('next') }}"
 ndmspc_log_level: "DEBUG"
 # VITE_NDMSPC_API_SERVERS injected into the entry container: the | separated
 # server list the ngnt web frontend offers. "Prod" points at this deployment's
@@ -130,4 +133,53 @@ ndmspc_container_concurrency: "{{ ndmspc_web_container_concurrency }}"
 # runs). Warning: overriding args without command can break the image's
 # entrypoint wrapper — set BOTH if you override.
 # ndmspc_command: ["ndmspc-server"]
-# ndmspc_args: ["-m", "/usr/share/ndmspc/macros/builtin/httpNgntBase.C,/usr/share/ndmspc/macros/builtin/httpNgnt.C"]
+# ndmspc_args: ["-m", "/usr/share/ndmspc/macros/tools/toolBase.C,/usr/share/ndmspc/macros/tools/toolNgnt.C"]
+# --- Slurm macro (with_slurm) ----------------------------------------------
+# toolSlurm.C is NOT in the image's default macro list. This role loads it (for
+# the entry server and for every room) only when the play runs with
+# with_slurm=true, by repeating the image's own CMD with the macro appended:
+# the image ENTRYPOINT is tini, so overriding args without command would make
+# tini exec "-m". The macro talks to slurmrestd over HTTP and identifies itself
+# as the SlurmUser account with a JWT (below), so it needs neither /etc/slurm nor
+# any Slurm client. An explicit ndmspc_command/ndmspc_args override wins and the
+# role adds nothing.
+ndmspc_http_slurm: "{{ with_slurm | default(false) | bool }}"
+ndmspc_macros_dir: "/usr/share/ndmspc/macros/tools"
+ndmspc_html_dir: "/usr/share/ndmspc/ndmspc-ui"
+ndmspc_macros: "{{ [ndmspc_macros_dir ~ '/toolBase.C', ndmspc_macros_dir ~ '/toolNgnt.C'] + ([ndmspc_macros_dir ~ '/toolSlurm.C'] if ndmspc_http_slurm | bool else []) }}"
+ndmspc_server_args: "ndmspc-server -m {{ ndmspc_macros | join(',') }} --html {{ ndmspc_html_dir }}"
+# The macro authenticates to slurmrestd with the X-SLURM-USER-NAME /
+# X-SLURM-USER-TOKEN headers (AuthAltTypes=auth/jwt). A token minted for the
+# SlurmUser account makes every request *that* account's, so slurmctld resolves it
+# from its own NSS (the 'slurm' account exists in every image) and slurmd runs the
+# jobs as uid 401, whatever uid the room itself runs as. The role mints the token
+# from the controller (tasks/slurm_token.yml) and mounts it from a Secret; it is
+# SlurmUser-equivalent, hence a file instead of an environment variable. The
+# router never loads toolSlurm.C, so it gets neither.
+ndmspc_slurm_namespace: "{{ slurm_namespace | default('slurm') }}"
+ndmspc_slurm_rest_service: "slurm-restapi"
+ndmspc_slurm_rest_port: 6820
+ndmspc_slurm_rest_url: "http://{{ ndmspc_slurm_rest_service }}.{{ ndmspc_slurm_namespace }}:{{ ndmspc_slurm_rest_port }}"
+# The account whose identity the rooms submit as — SlurmUser, so the jobs run as
+# its uid (401) on the compute nodes.
+ndmspc_slurm_rest_user: "slurm"
+ndmspc_slurm_controller_pod: "slurm-controller-0"
+ndmspc_slurm_token_secret: "ndmspc-slurm-token"
+ndmspc_slurm_token_key: "token"
+ndmspc_slurm_token_mount_path: "/var/run/slurm"
+ndmspc_slurm_token_file: "{{ ndmspc_slurm_token_mount_path }}/{{ ndmspc_slurm_token_key }}"
+# Optional data_parser version to pin (e.g. "v0.0.45"). Empty lets the macro
+# negotiate it against slurmrestd once, which is what a room image shared across
+# clusters wants: slurmrestd serves one URL per version and has no "latest" alias.
+ndmspc_slurm_rest_version: ""
+# Seconds a minted token stays valid; 0 = never expires. Rooms cannot renew it
+# themselves, so a bounded lifespan needs a re-run (--tags apply re-mints)
+# before it lapses. scontrol takes the literal keyword 'infinite' for a token
+# that never expires and rejects 'lifespan=0' as an invalid value, so 0 is
+# translated to that keyword for the call below.
+ndmspc_slurm_token_lifespan: 0
+ndmspc_slurm_token_lifespan_arg: "{{ 'infinite' if (ndmspc_slurm_token_lifespan | int) == 0 else ndmspc_slurm_token_lifespan }}"
+# Room identity: the ndmspc image's own account (1000), plus the Slurm group so
+# files a job writes as uid 401 stay readable from the room.
+ndmspc_room_runas_uid: 1000
+ndmspc_room_runas_gid: 401

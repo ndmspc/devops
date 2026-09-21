@@ -9,6 +9,25 @@
 #
 # One room = one Knative Service with max-scale 1, so a room is a single
 # instance; containerConcurrency/target let all its members share that pod.
+#
+# With toolSlurm.C (with_slurm) a room submits to Slurm over REST: a JWT for the
+# SlurmUser account is mounted from a Secret (tasks/slurm_token.yml) and the
+# slurmrestd URL, user and token path are handed over in the environment, which
+# the macro turns into the X-SLURM-USER-NAME / X-SLURM-USER-TOKEN headers. The
+# submission is then slurm's, so slurmd runs the job as uid 401 whatever uid the
+# room itself runs as - the room stays on the image's own account (1000) and
+# needs neither /etc/slurm, nor the cluster key, nor a sackd socket. The token is
+# SlurmUser-equivalent, so it is mounted as a file the macro reads, never
+# exported as an environment variable.
+#
+{% set ndmspc_slurm_client = ndmspc_http_slurm | bool %}
+{% set ndmspc_slurm_cmd = ndmspc_http_slurm | bool and ndmspc_args is undefined %}
+{% set ndmspc_room_mounts = [] %}
+{% set ndmspc_room_volumes = [] %}
+{% if ndmspc_slurm_client %}
+{% set _ = ndmspc_room_mounts.append({'name': 'slurm-token', 'mountPath': ndmspc_slurm_token_mount_path, 'readOnly': True}) %}
+{% set _ = ndmspc_room_volumes.append({'name': 'slurm-token', 'secret': {'secretName': ndmspc_slurm_token_secret}}) %}
+{% endif %}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -37,20 +56,36 @@ data:
                 "image": "{{ ndmspc_image }}",
 {% if ndmspc_args is defined %}
                 "args": {{ ndmspc_args | to_json }},
+{% elif ndmspc_slurm_cmd %}
+                "command": ["/bin/bash", "-c"],
+                "args": ["{{ ndmspc_server_args }}"],
 {% endif %}
                 "env": [
-                  {"name": "NDMSPC_LOG_LEVEL", "value": "{{ ndmspc_log_level }}"}
+                  {"name": "NDMSPC_LOG_LEVEL", "value": "{{ ndmspc_log_level }}"}{% if ndmspc_slurm_client %},
+                  {"name": "NDMSPC_SLURM_REST_URL", "value": "{{ ndmspc_slurm_rest_url }}"},
+                  {"name": "NDMSPC_SLURM_REST_USER", "value": "{{ ndmspc_slurm_rest_user }}"},
+                  {"name": "NDMSPC_SLURM_REST_TOKEN_FILE", "value": "{{ ndmspc_slurm_token_file }}"}{% if ndmspc_slurm_rest_version | default('') | length > 0 %},
+                  {"name": "NDMSPC_SLURM_REST_VERSION", "value": "{{ ndmspc_slurm_rest_version }}"}{% endif %}{% endif %}
                 ],
                 "ports": [{"containerPort": 8080}],
+{% if ndmspc_room_mounts | length > 0 %}
+                "volumeMounts": {{ ndmspc_room_mounts | to_json }},
+{% endif %}
                 "securityContext": {
                   "allowPrivilegeEscalation": false,
                   "runAsNonRoot": true,
+{% if ndmspc_slurm_client %}
+                  "runAsUser": {{ ndmspc_room_runas_uid }},
+                  "runAsGroup": {{ ndmspc_room_runas_gid }},
+{% else %}
                   "runAsUser": 1000,
+{% endif %}
                   "capabilities": {"drop": ["ALL"]},
                   "seccompProfile": {"type": "RuntimeDefault"}
                 }
               }
-            ]
+            ]{% if ndmspc_room_volumes | length > 0 %},
+            "volumes": {{ ndmspc_room_volumes | to_json }}{% endif %}
           }
         }
       }

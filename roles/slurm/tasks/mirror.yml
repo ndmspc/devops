@@ -1,0 +1,109 @@
+---
+# Copy the images the Slinky charts reference into an internal registry. Invoked
+# by playbooks/slurm-mirror.yml (the slurm role defaults provide the image list,
+# the source registry and the tags).
+- name: "Mirror the Slinky images"
+  tags:
+    - mirror
+  block:
+    - name: "Fail early when slurm_mirror_registry is not set"
+      when: slurm_mirror_registry | length == 0
+      ansible.builtin.fail:
+        msg: >
+          Set the destination registry prefix, e.g.
+          -e slurm_mirror_registry=registry.example.com/slinky
+
+    - name: "Determine the operator image tag"
+      # The operator chart tags its images with the chart version (read from the
+      # vendored Chart.yaml); slurm_operator_image_tag overrides it.
+      ansible.builtin.set_fact:
+        slurm_mirror_tag_operator: >-
+          {{ slurm_operator_image_tag if (slurm_operator_image_tag | length > 0)
+             else ((lookup('ansible.builtin.file', slurm_operator_chart_yaml) | from_yaml).version
+                   if slurm_operator_chart_yaml is exists else '') }}
+
+    - name: "Fail when the operator image tag is unknown"
+      when: slurm_mirror_tag_operator | length == 0
+      ansible.builtin.fail:
+        msg: >
+          Could not determine the slurm-operator image tag (the operator chart
+          version): '{{ slurm_operator_chart_yaml }}' does not exist. Let the
+          playbook vendor the charts first, or pass
+          -e slurm_operator_image_tag=<version>.
+
+    - name: "Pull the Slinky images"
+      ansible.builtin.command: >
+        {{ slurm_mirror_container_tool }} pull {{ slurm_mirror_pull_args }}
+        {{ slurm_mirror_source_registry }}/{{ slurm_mirror_image.name }}:{{ slurm_mirror_image.tag }}
+      loop: "{{ slurm_images }}"
+      loop_control:
+        loop_var: slurm_mirror_image
+        label: "{{ slurm_mirror_image.name }}:{{ slurm_mirror_image.tag }}"
+      register: slurm_mirror_pull_result
+      until: slurm_mirror_pull_result is succeeded
+      retries: "{{ slurm_helm_retries }}"
+      delay: "{{ slurm_helm_delay }}"
+      changed_when: true
+
+    - name: "Tag the Slinky images for {{ slurm_mirror_registry }}"
+      ansible.builtin.command: >
+        {{ slurm_mirror_container_tool }} tag
+        {{ slurm_mirror_source_registry }}/{{ slurm_mirror_image.name }}:{{ slurm_mirror_image.tag }}
+        {{ slurm_mirror_registry }}/{{ slurm_mirror_image.name }}:{{ slurm_mirror_image.tag }}
+      loop: "{{ slurm_images }}"
+      loop_control:
+        loop_var: slurm_mirror_image
+        label: "{{ slurm_mirror_image.name }}:{{ slurm_mirror_image.tag }}"
+      changed_when: true
+
+    - name: "Push the Slinky images to {{ slurm_mirror_registry }}"
+      ansible.builtin.command: >
+        {{ slurm_mirror_container_tool }} push
+        {{ slurm_mirror_registry }}/{{ slurm_mirror_image.name }}:{{ slurm_mirror_image.tag }}
+      loop: "{{ slurm_images }}"
+      loop_control:
+        loop_var: slurm_mirror_image
+        label: "{{ slurm_mirror_image.name }}:{{ slurm_mirror_image.tag }}"
+      register: slurm_mirror_push_result
+      until: slurm_mirror_push_result is succeeded
+      retries: "{{ slurm_helm_retries }}"
+      delay: "{{ slurm_helm_delay }}"
+      changed_when: true
+
+    - name: "Mirror the alpine sidecar image"
+      vars:
+        slurm_mirror_alpine_source: "{{ slurm_alpine_image }}:latest"
+        slurm_mirror_alpine_dest: "{{ slurm_mirror_registry }}/alpine:latest"
+      block:
+        - name: "Pull {{ slurm_mirror_alpine_source }}"
+          ansible.builtin.command: >
+            {{ slurm_mirror_container_tool }} pull {{ slurm_mirror_pull_args }}
+            {{ slurm_mirror_alpine_source }}
+          register: slurm_mirror_alpine_pull_result
+          until: slurm_mirror_alpine_pull_result is succeeded
+          retries: "{{ slurm_helm_retries }}"
+          delay: "{{ slurm_helm_delay }}"
+          changed_when: true
+
+        - name: "Tag {{ slurm_mirror_alpine_source }} as {{ slurm_mirror_alpine_dest }}"
+          ansible.builtin.command: >
+            {{ slurm_mirror_container_tool }} tag
+            {{ slurm_mirror_alpine_source }} {{ slurm_mirror_alpine_dest }}
+          changed_when: true
+
+        - name: "Push {{ slurm_mirror_alpine_dest }}"
+          ansible.builtin.command: >
+            {{ slurm_mirror_container_tool }} push {{ slurm_mirror_alpine_dest }}
+          register: slurm_mirror_alpine_push_result
+          until: slurm_mirror_alpine_push_result is succeeded
+          retries: "{{ slurm_helm_retries }}"
+          delay: "{{ slurm_helm_delay }}"
+          changed_when: true
+
+    - name: "Print how to deploy against the mirror"
+      ansible.builtin.debug:
+        msg: >-
+          Mirrored {{ slurm_images | length }} Slinky images and alpine:latest to
+          {{ slurm_mirror_registry }}. Deploy against the mirror by adding:
+          -e slurm_image_registry={{ slurm_mirror_registry }}
+          -e slurm_alpine_image={{ slurm_mirror_registry }}/alpine

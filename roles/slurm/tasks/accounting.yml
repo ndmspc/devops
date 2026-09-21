@@ -1,0 +1,93 @@
+---
+- name: "Install the Slurm accounting database (mariadb-operator)"
+  tags:
+    - install
+    - init
+    - apply
+  block:
+    - name: "Add the mariadb-operator helm repository"
+      ansible.builtin.command: >
+        {{ helm_binary }} repo add mariadb-operator {{ slurm_mariadb_operator_repo }}
+      changed_when: true
+
+    - name: "Update the helm repositories"
+      ansible.builtin.command: "{{ helm_binary }} repo update"
+      changed_when: true
+
+    - name: "Install the mariadb-operator CRDs"
+      ansible.builtin.command: >
+        {{ helm_binary }} upgrade --install mariadb-operator-crds
+        mariadb-operator/mariadb-operator-crds
+        {{ slurm_mariadb_operator_version_arg }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: slurm_mariadb_crds_result
+      until: slurm_mariadb_crds_result.rc == 0
+      retries: "{{ slurm_helm_retries }}"
+      delay: "{{ slurm_helm_delay }}"
+      changed_when: true
+
+    - name: "Install the mariadb-operator"
+      ansible.builtin.command: >
+        {{ helm_binary }} upgrade --install mariadb-operator
+        mariadb-operator/mariadb-operator
+        --namespace {{ slurm_mariadb_operator_namespace }} --create-namespace
+        {{ slurm_mariadb_operator_version_arg }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: slurm_mariadb_operator_result
+      until: slurm_mariadb_operator_result.rc == 0
+      retries: "{{ slurm_helm_retries }}"
+      delay: "{{ slurm_helm_delay }}"
+      changed_when: true
+
+    - name: "Wait for the mariadb-operator webhook"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} --namespace {{ slurm_mariadb_operator_namespace }} rollout status
+        deployment/mariadb-operator-webhook --timeout=300s
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      changed_when: false
+
+    - name: "Create the Slurm namespace {{ slurm_namespace }}"
+      # The database lives next to the Slurm cluster (the chart's default
+      # accounting.storageConfig points at it); create it before the Slurm
+      # release so the MariaDB CR can be applied here.
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ slurm_namespace }}"
+        kubeconfig: "{{ kubeconfig }}"
+
+    - name: "Render the MariaDB manifest"
+      ansible.builtin.template:
+        src: mariadb.yaml.j2
+        dest: "{{ slurm_mariadb_manifest_path }}"
+        mode: "0644"
+
+    - name: "Apply the MariaDB database"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} apply -f {{ slurm_mariadb_manifest_path }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      changed_when: true
+
+    - name: "Wait for the MariaDB database to become ready"
+      kubernetes.core.k8s_info:
+        api_version: k8s.mariadb.com/v1alpha1
+        kind: MariaDB
+        name: "{{ slurm_mariadb_name }}"
+        namespace: "{{ slurm_namespace }}"
+        kubeconfig: "{{ kubeconfig }}"
+      register: slurm_mariadb_info
+      until: >-
+        slurm_mariadb_info.resources | length > 0 and
+        ((slurm_mariadb_info.resources[0].status | default({})).conditions | default([])
+         | selectattr('type', 'equalto', 'Ready')
+         | selectattr('status', 'equalto', 'True') | list | length > 0)
+      retries: "{{ slurm_wait_retries }}"
+      delay: "{{ slurm_wait_delay }}"
+      changed_when: false

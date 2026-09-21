@@ -1,0 +1,31 @@
+---
+# Publish the Slinky Slinky charts this role installs into a chart registry clusters
+# can pull from without credentials - a public GitLab project's OCI chart registry:
+#
+#   GITLAB_USERNAME=<user> GITLAB_TOKEN=<token> \
+#   ansible-playbook playbooks/slurm-charts-publish.yml \
+#       -e slurm_charts_oci_repo=oci://registry.gitlab.com/ndmspc/ndmspc/charts
+#
+# Then the charts are reachable anonymously:
+#
+#   helm show chart oci://registry.gitlab.com/ndmspc/ndmspc/charts/slurm --version <v>
+#
+# The charts are vendored first (the same copy the cluster install uses), so this
+# is also how a patched chart would be republished.
+- name: "Publish the Slurm charts"
+  hosts: all
+  gather_facts: true
+  vars:
+    ndmspc_env_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ndmspc/env"
+    # Charts are not cluster specific; keep the vendored and packaged copies here.
+    ndmspc_cluster_dir: "{{ ndmspc_env_dir }}/charts"
+  tasks:
+    - name: "Vendor the Slinky charts"
+      ansible.builtin.include_role:
+        name: slurm
+        tasks_from: charts.yml
+
+    - name: "Publish the vendored charts"
+      ansible.builtin.include_role:
+        name: slurm
+        tasks_from: publish_charts.yml

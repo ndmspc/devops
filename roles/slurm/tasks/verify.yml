@@ -1,0 +1,96 @@
+---
+- name: "Verify the Slurm operator"
+  tags:
+    - verify
+  block:
+    - name: "Check the slurm-operator deployments"
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ slurm_operator_deployment_item }}"
+        namespace: "{{ slurm_operator_namespace }}"
+        kubeconfig: "{{ kubeconfig }}"
+      loop:
+        - "{{ slurm_operator_release }}"
+        - "{{ slurm_operator_release }}-webhook"
+      loop_control:
+        loop_var: slurm_operator_deployment_item
+      register: slurm_operator_deployments_result
+
+    - name: "Fail when a slurm-operator deployment is missing"
+      ansible.builtin.fail:
+        msg: "a slurm-operator deployment in {{ slurm_operator_namespace }} is not installed"
+      when: >
+        slurm_operator_deployments_result.results
+        | selectattr('resources', 'equalto', []) | list | length > 0
+
+    - name: "List the Slinky CRDs"
+      ansible.builtin.command: "{{ kubectl_binary }} get crd -o name"
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: slurm_crds_result
+      changed_when: false
+
+- name: "Verify the Slurm cluster"
+  tags:
+    - verify
+  block:
+    - name: "Check the Slurm controller"
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: StatefulSet
+        name: slurm-controller
+        namespace: "{{ slurm_namespace }}"
+        kubeconfig: "{{ kubeconfig }}"
+      register: slurm_controller_result
+
+    - name: "Fail when the Slurm controller is not ready"
+      ansible.builtin.fail:
+        msg: "the Slurm controller in {{ slurm_namespace }} has no ready replica"
+      when: >
+        slurm_controller_result.resources | length == 0
+        or (((slurm_controller_result.resources[0].status | default({})).readyReplicas | default(0)) | int) < 1
+
+    - name: "List the Slurm pods"
+      ansible.builtin.command: "{{ kubectl_binary }} --namespace {{ slurm_namespace }} get pods"
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: slurm_pods_result
+      changed_when: false
+
+    - name: "Print the Slurm pods"
+      ansible.builtin.debug:
+        var: slurm_pods_result.stdout_lines
+
+    - name: "Print the Slinky CRDs"
+      ansible.builtin.debug:
+        msg: >-
+          Slinky CRDs:
+          {{ slurm_crds_result.stdout_lines | select('search', 'slinky') | list | join(', ') }}
+
+    - name: "Print sinfo"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} --namespace {{ slurm_namespace }} exec slurm-controller-0 -- sinfo
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: slurm_sinfo_result
+      changed_when: false
+      failed_when: false
+
+    - name: "Show sinfo"
+      ansible.builtin.debug:
+        var: slurm_sinfo_result.stdout_lines
+
+    - name: "Run a test job (srun hostname)"
+      when: slurm_verify_run_test | bool
+      ansible.builtin.command: >
+        {{ kubectl_binary }} --namespace {{ slurm_namespace }} exec slurm-controller-0 -- srun hostname
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: slurm_srun_result
+      changed_when: false
+
+    - name: "Show the test job output"
+      when: slurm_verify_run_test | bool
+      ansible.builtin.debug:
+        var: slurm_srun_result.stdout_lines

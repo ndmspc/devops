@@ -48,6 +48,13 @@
       changed_when: true
       when: ndmspc_room_router_enabled | bool
 
+    - name: "Prepare the Slurm REST credentials for rooms"
+      # Mints the Slurm token the rooms submit with; the room skeleton mounts the
+      # resulting Secret (see tasks/slurm_token.yml).
+      when: ndmspc_http_slurm | bool
+      ansible.builtin.include_tasks:
+        file: slurm_token.yml
+
     - name: "Render ndmspc room skeleton manifest"
       ansible.builtin.template:
         src: ndmspc-room-skeleton.yaml.j2

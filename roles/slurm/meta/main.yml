@@ -1,0 +1,7 @@
+---
+galaxy_info:
+  role_name: slurm
+  author: Martin Vala
+  description: Slurm (Slinky operator) role
+  min_ansible_version: 2.15.0
+  license: GPL-2.0-or-later

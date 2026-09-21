@@ -1,0 +1,234 @@
+---
+ndmspc_env_dir: "{{ ansible_facts['env']['HOME'] }}/.ndmspc/env"
+ndmspc_cluster_dir: "{{ ndmspc_env_dir }}/{{ with_cluster | default('last-cluster') }}"
+ndmspc_retries: 3
+ndmspc_delay: 15
+helm_binary: "helm"
+kubectl_binary: "kubectl"
+kubeconfig: "{{ ansible_facts['env']['HOME'] }}/.kube/config"
+
+# Chart repository (OCI) used when the charts are not vendored (slurm_charts_dir
+# empty). The default is the ndmspc devops registry, where the devops pipeline
+# publishes the Slinky charts (public, so no login is needed); the upstream source is
+# oci://ghcr.io/slinkyproject/charts. Charts are pulled directly by the helm binary;
+# no 'helm repo add' is needed for oci:// urls.
+slurm_chart_repo: "oci://registry.gitlab.com/ndmspc/devops/charts"
+# Chart version applied to each release. Empty = latest (what the upstream
+# install commands do); pin it (e.g. "1.2.2") for reproducible installs. Ignored
+# when slurm_charts_dir is set (local charts carry their own version).
+slurm_chart_version: ""
+slurm_chart_version_arg: "{{ ('--version ' ~ slurm_chart_version) if (slurm_chart_version | length > 0 and slurm_charts_dir | length == 0) else '' }}"
+
+# Charts are vendored per cluster: the role extracts the Slinky chart sources
+# (the 'helm/' directory of SlinkyProject/slurm-operator) into this directory and
+# installs from disk, so no chart registry access is needed at install time.
+# Set it to "" to install the charts from slurm_chart_repo (OCI) instead.
+slurm_charts_dir: "{{ ndmspc_cluster_dir }}/slurm-charts"
+slurm_charts_root: "{{ slurm_charts_dir }}/helm"
+# Vendored revision of SlinkyProject/slurm-operator. Pinned to the newest released
+# tag: 'main' may be a pre-release whose chart version has no published images
+# (e.g. a 1.3.0-rc1 chart while ghcr only has up to 1.2.2 -> ImagePullBackOff on
+# ghcr.io/slinkyproject/slurm-operator:<chart version>). Bump it to upgrade.
+slurm_charts_ref: "v1.2.2"
+# Where the chart sources are fetched from. Point this at an internal mirror of
+# the repository archive if github.com is not reachable.
+slurm_charts_archive_url: "https://github.com/SlinkyProject/slurm-operator/archive/{{ slurm_charts_ref }}.tar.gz"
+slurm_charts_archive_path: "{{ ndmspc_cluster_dir }}/slurm-operator-{{ slurm_charts_ref }}.tar.gz"
+slurm_charts_validate_certs: true
+# The three charts, from the vendored sources (or the OCI repository when
+# slurm_charts_dir is empty). The upstream layout under <slurm_charts_dir>/helm:
+#   <slurm_charts_dir>/helm/slurm-operator-crds
+#   <slurm_charts_dir>/helm/slurm-operator
+#   <slurm_charts_dir>/helm/slurm
+slurm_crds_chart: "{{ (slurm_charts_root ~ '/slurm-operator-crds') if (slurm_charts_dir | length > 0) else (slurm_chart_repo ~ '/slurm-operator-crds') }}"
+slurm_operator_chart: "{{ (slurm_charts_root ~ '/slurm-operator') if (slurm_charts_dir | length > 0) else (slurm_chart_repo ~ '/slurm-operator') }}"
+slurm_cluster_chart: "{{ (slurm_charts_root ~ '/slurm') if (slurm_charts_dir | length > 0) else (slurm_chart_repo ~ '/slurm') }}"
+
+# Image registry. The defaults point at the ndmspc devops registry, which mirrors the
+# upstream Slinky component images (slurmctld, slurmd, slurmdbd, slurmrestd, login) and
+# alpine, so a deployment needs no ghcr access and no registry credentials (that
+# project is public). Override them for the vendor registries directly, for an
+# internal mirror, or for the ported ndmspc images:
+#   -e slurm_image_registry=ghcr.io/slinkyproject
+#   -e slurm_operator_image_registry=ghcr.io/slinkyproject
+#   -e slurm_alpine_image=docker.io/library/alpine
+# Only the repository is overridden per component (the charts have no global registry
+# value), so each chart's image tag is preserved.
+#
+# 'slurm_operator_image_registry' is separate because the operator/webhook are Go
+# binaries that are not part of a Slurm port/mirror of the component images - the
+# devops registry mirrors them as well, tagged with the operator chart version (see
+# playbooks/slurm-mirror.yml).
+slurm_image_registry: "registry.gitlab.com/ndmspc/devops"
+slurm_operator_image_registry: "registry.gitlab.com/ndmspc/devops"
+slurm_alpine_image: "registry.gitlab.com/ndmspc/devops/alpine"
+
+# Worker image: the slurmd container of the NodeSet pods (the Slurm compute nodes).
+# 'slurm_slurmd_image' is the full image reference, optionally tagged
+# ("<repository>[:<tag>]"; without a tag the chart's tag is kept).
+# A deployment that pins an ndmspc release (ndmspc_version) runs the ndmspc-built
+# worker on its compute nodes - ndmspc + ROOT, published on every ndmspc tag - at that
+# same tag, so the compute nodes and the rooms stay on one revision. Otherwise the
+# upstream worker mirrored in the registry above is used. A single nodeset is
+# overridden via slurm_extra_values.nodesets.<name>.slurmd.image, or directly in
+# slurm_nodesets.
+slurm_slurmd_image: >-
+  {{ ('registry.gitlab.com/ndmspc/ndmspc/slurmd:' ~ ndmspc_version)
+     if (ndmspc_version | default('')) | length > 0 else (slurm_image_registry ~ '/slurmd') }}
+# The chart takes repository and tag separately: split the tag off
+# slurm_slurmd_image. Only the segment after the last '/' counts, so a ':port' in
+# the registry (e.g. localhost:5001/slurmd) is not mistaken for a tag.
+slurm_slurmd_image_tag: "{{ slurm_slurmd_image.rsplit(':', 1)[1] if (':' in slurm_slurmd_image.rsplit('/', 1)[-1]) else '' }}"
+slurm_slurmd_image_repository: "{{ slurm_slurmd_image.rsplit(':', 1)[0] if (':' in slurm_slurmd_image.rsplit('/', 1)[-1]) else slurm_slurmd_image }}"
+
+# Optional tag applied to every Slurm component image (slurmctld, reconfigure,
+# restapi, accounting, login and the worker unless its own tag is set). Empty
+# keeps each chart's own tag. Use it when the component images come from a custom
+# build that is not tagged with the chart's tags (e.g. the ndmspc port):
+#   -e slurm_image_registry=registry.gitlab.com/ndmspc/ndmspc -e slurm_component_image_tag=26.05
+slurm_component_image_tag: ""
+
+# Image mirror (playbooks/slurm-mirror.yml): copy the images above from the
+# upstream registries into the destination registry below with the container
+# tool, from a host that can reach ghcr.io (no ghcr login needed - the images are
+# public). Tags mirror what the cluster pulls: the Slurm components use
+# 'slurm_component_image_tag' when set (else 'slurm_image_tag'); the operator/
+# webhook use the operator chart version, read from the vendored chart
+# (slurm_operator_image_tag overrides it).
+#
+# The destination defaults to the local registry the local cluster profiles run:
+# kind/minikube publish it on localhost:<registry_port> and configure their nodes
+# to pull from there, so on those clusters the mirror pushes into the cluster's
+# own registry (no flags); pass an external registry for anything else.
+slurm_mirror_registry: >-
+  {{ ('localhost:' ~ (registry_port | default(5001)))
+     if ((with_cluster | default('')) in ['kind', 'minikube']) else '' }}
+slurm_mirror_source_registry: "ghcr.io/slinkyproject"
+slurm_mirror_container_tool: "{{ container_tool | default('docker') }}"
+# Extra arguments for the mirror 'pull' (e.g. "--platform linux/amd64" when the
+# cluster nodes differ from the mirror host architecture).
+slurm_mirror_pull_args: ""
+slurm_image_tag: "26.05-ubuntu26.04"
+slurm_operator_image_tag: ""
+slurm_operator_chart_yaml: "{{ slurm_charts_root }}/slurm-operator/Chart.yaml"
+# Tag the mirror copies the Slurm components at: the component tag when set,
+# else the upstream 'slurm_image_tag'.
+slurm_mirror_component_tag: "{{ slurm_component_image_tag | default(slurm_image_tag, true) }}"
+slurm_images:
+  - { name: "slurm-operator", tag: "{{ slurm_mirror_tag_operator }}" }
+  - { name: "slurm-operator-webhook", tag: "{{ slurm_mirror_tag_operator }}" }
+  - { name: "slurmctld", tag: "{{ slurm_mirror_component_tag }}" }
+  - { name: "slurmrestd", tag: "{{ slurm_mirror_component_tag }}" }
+  - { name: "slurmdbd", tag: "{{ slurm_mirror_component_tag }}" }
+  - { name: "login", tag: "{{ slurm_mirror_component_tag }}" }
+  - { name: "slurmd", tag: "{{ slurm_mirror_component_tag }}" }
+
+# Optional registry authentication for the OCI charts (ghcr.io). When enabled,
+# 'helm registry login' runs before any helm pull. Credentials are read from the
+# environment by default, so no secret is committed:
+#   export GHCR_USERNAME=<github-user> GHCR_TOKEN=<PAT with read:packages>
+slurm_registry_login: false
+slurm_registry_host: "ghcr.io"
+slurm_registry_username: "{{ lookup('ansible.builtin.env', 'GHCR_USERNAME', default='') }}"
+slurm_registry_password: "{{ lookup('ansible.builtin.env', 'GHCR_TOKEN', default='') }}"
+
+# Retry the helm install/pull calls (transient registry/network errors, e.g. the
+# TLS/403 issues seen behind restrictive egress).
+slurm_helm_retries: 3
+slurm_helm_delay: 15
+
+# slurm-operator (CRDs installed as a separate release, as upstream recommends)
+slurm_operator_namespace: "slinky"
+slurm_operator_release: "slurm-operator"
+slurm_operator_crds_release: "slurm-operator-crds"
+# Namespace-scoped watching: comma separated list of namespaces the operator and
+# webhook reconcile (e.g. "slurm-system,production"). Empty = all namespaces.
+slurm_operator_watch_namespaces: ""
+slurm_operator_namespaces_args: >-
+  {{ ('--set operator.namespaces=' ~ slurm_operator_watch_namespaces ~
+      ' --set webhook.namespaces=' ~ slurm_operator_watch_namespaces)
+     if (slurm_operator_watch_namespaces | length > 0) else '' }}
+slurm_operator_extra_args: ""
+# Escape hatch for the slurm-operator chart, merged (recursively) into its values
+# file. The repositories are already overridden via slurm_image_registry; use this
+# e.g. to pin an image tag: -e slurm_operator_extra_values='{"operator":{"image":{"tag":"1.2.2"}}}'
+slurm_operator_extra_values: {}
+# The operator webhook needs cert-manager. When it is not installed yet this
+# role runs the certmanager role's install with the ACME ClusterIssuers
+# disabled (no certmanager_email required); an existing cert-manager (e.g. the
+# CERN platform one) is reused untouched.
+slurm_ensure_certmanager: true
+
+# Slurm cluster
+slurm_namespace: "slurm"
+slurm_release: "slurm"
+slurm_nodesets:
+  slinky: {}
+slurm_partitions_all_enabled: true
+slurm_extra_args: ""
+# Escape hatch: merged last (recursively) into the slurm chart values, so any
+# upstream value can be overridden without changing the role (e.g. GPU nodesets,
+# extraConfMap, a custom accounting database, ...). See roles/slurm/README.md.
+slurm_extra_values: {}
+slurm_wait_retries: 60
+slurm_wait_delay: 10
+
+# Publishing the charts (playbooks/slurm-charts-publish.yml): package the vendored
+# Slinky charts and push them to an OCI chart registry. Point it at a public GitLab
+# project's registry (e.g. oci://registry.gitlab.com/ndmspc/ndmspc/charts) and
+# clusters pull charts anonymously - no chart CDN and no ghcr login. Credentials are
+# only needed to publish, from GITLAB_USERNAME / GITLAB_TOKEN.
+slurm_charts_oci_repo: ""
+slurm_charts_registry_host: "registry.gitlab.com"
+slurm_charts_registry_username: "{{ lookup('ansible.builtin.env', 'GITLAB_USERNAME', default='') }}"
+slurm_charts_registry_password: "{{ lookup('ansible.builtin.env', 'GITLAB_TOKEN', default='') }}"
+slurm_charts_publish_dir: "{{ ndmspc_cluster_dir }}/published-charts"
+
+# Controller persistence (slurmctld state save). Enabled by default (as the
+# chart). Empty storage class = the cluster default StorageClass; set it on a
+# cluster without a default one.
+slurm_controller_persistence_enabled: true
+slurm_controller_storage_class: ""
+
+# Accounting: uses the mariadb-operator and a MariaDB CR in the Slurm namespace.
+# The database is configured to match the chart's default accounting.storageConfig;
+# a different database requires overriding slurm_extra_values.accounting.
+slurm_accounting_enabled: false
+slurm_mariadb_name: "mariadb"
+slurm_mariadb_operator_namespace: "mariadb"
+slurm_mariadb_operator_repo: "https://helm.mariadb.com/mariadb-operator"
+slurm_mariadb_operator_version: ""
+slurm_mariadb_operator_version_arg: "{{ ('--version ' ~ slurm_mariadb_operator_version) if (slurm_mariadb_operator_version | length > 0) else '' }}"
+slurm_mariadb_username: "slurm"
+slurm_mariadb_database: "slurm_acct_db"
+slurm_mariadb_storage_size: "16Gi"
+slurm_mariadb_storage_class: ""
+
+# Metrics: exposes controller metrics and a Prometheus ServiceMonitor. Requires
+# the Prometheus operator CRDs; install kube-prometheus-stack with the role when
+# the cluster does not provide it (slurm_metrics_install_prometheus).
+slurm_metrics_enabled: false
+slurm_metrics_service_monitor_enabled: "{{ slurm_metrics_enabled }}"
+slurm_metrics_install_prometheus: false
+slurm_prometheus_namespace: "prometheus"
+slurm_prometheus_repo: "https://prometheus-community.github.io/helm-charts"
+slurm_prometheus_release: "prometheus"
+slurm_prometheus_chart: "kube-prometheus-stack"
+slurm_prometheus_version: ""
+slurm_prometheus_version_arg: "{{ ('--version ' ~ slurm_prometheus_version) if (slurm_prometheus_version | length > 0) else '' }}"
+
+# Login pods (loginsets). Requires an identity source: an sssd.conf and/or a
+# root authorized key. On kind/minikube the login Service gets a LoadBalancer IP
+# from the metallb installed by the kind_cluster role.
+slurm_login_enabled: false
+slurm_login_name: "slinky"
+slurm_login_sssd_conf: ""
+slurm_login_root_ssh_authorized_keys: "{{ ansible_facts['env']['HOME'] }}/.ssh/id_ed25519.pub"
+
+# Functional check in verify: run 'srun hostname' on the controller.
+slurm_verify_run_test: false
+
+# Rendered file paths
+slurm_values_path: "{{ ndmspc_cluster_dir }}/slurm-values.yaml"
+slurm_operator_values_path: "{{ ndmspc_cluster_dir }}/slurm-operator-values.yaml"
+slurm_mariadb_manifest_path: "{{ ndmspc_cluster_dir }}/slurm-mariadb.yaml"

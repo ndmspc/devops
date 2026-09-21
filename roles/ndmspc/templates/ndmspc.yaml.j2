@@ -7,6 +7,12 @@
 # room plus an HTTPRoute per room matching ?<param>=<id>, so steady-state traffic
 # goes gateway -> room without touching the router.
 # Plus the ClusterDomainClaim / DomainMapping for the public hostname.
+#
+# toolSlurm.C runs in the rooms (see the room skeleton). A non-router entry
+# Service - which serves the same macros itself - would need the same Slurm REST
+# credentials (the token Secret mounted plus the NDMSPC_SLURM_REST_* variables);
+# that combination is not wired here, so run rooms (ndmspc_room_router_enabled)
+# when with_slurm is on.
 ---
 apiVersion: serving.knative.dev/v1
 kind: Service
@@ -74,11 +80,17 @@ spec:
           args: {{ ndmspc_room_router_args | to_json }}
 {% endif %}
 {% else %}
+{% set ndmspc_slurm_cmd = ndmspc_http_slurm | bool and ndmspc_command is undefined and ndmspc_args is undefined %}
 {% if ndmspc_command is defined %}
           command: {{ ndmspc_command | to_json }}
+{% elif ndmspc_slurm_cmd %}
+          # with_slurm: repeat the image's own CMD, adding toolSlurm.C.
+          command: ["/bin/bash", "-c"]
 {% endif %}
 {% if ndmspc_args is defined %}
           args: {{ ndmspc_args | to_json }}
+{% elif ndmspc_slurm_cmd %}
+          args: ["{{ ndmspc_server_args }}"]
 {% endif %}
 {% endif %}
           ports:

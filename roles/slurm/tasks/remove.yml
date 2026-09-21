@@ -1,0 +1,78 @@
+---
+- name: "Remove the Slurm cluster"
+  tags:
+    - clean
+  ansible.builtin.command: >
+    {{ helm_binary }} uninstall {{ slurm_release }}
+    --namespace {{ slurm_namespace }} --ignore-not-found
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+  changed_when: true
+  failed_when: false
+
+- name: "Remove the Slurm operator"
+  tags:
+    - clean
+  ansible.builtin.command: >
+    {{ helm_binary }} uninstall {{ slurm_operator_release }}
+    --namespace {{ slurm_operator_namespace }} --ignore-not-found
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+  changed_when: true
+  failed_when: false
+
+- name: "Remove the slurm-operator CRDs"
+  tags:
+    - clean
+  ansible.builtin.command: >
+    {{ helm_binary }} uninstall {{ slurm_operator_crds_release }} --ignore-not-found
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+  changed_when: true
+  failed_when: false
+
+- name: "Remove the accounting database"
+  # Only removes what this role installed (the mariadb-operator releases and the
+  # MariaDB CR); a database/operator provided by the platform is never touched.
+  when: slurm_accounting_enabled | bool
+  tags:
+    - clean
+  block:
+    - name: "Delete the MariaDB database"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} --namespace {{ slurm_namespace }} delete mariadb {{ slurm_mariadb_name }} --ignore-not-found
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      changed_when: true
+      failed_when: false
+
+    - name: "Remove the mariadb-operator"
+      ansible.builtin.command: >
+        {{ helm_binary }} uninstall mariadb-operator
+        --namespace {{ slurm_mariadb_operator_namespace }} --ignore-not-found
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      changed_when: true
+      failed_when: false
+
+    - name: "Remove the mariadb-operator CRDs"
+      ansible.builtin.command: >
+        {{ helm_binary }} uninstall mariadb-operator-crds --ignore-not-found
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      changed_when: true
+      failed_when: false
+
+- name: "Remove Prometheus"
+  when:
+    - slurm_metrics_enabled | bool
+    - slurm_metrics_install_prometheus | bool
+  tags:
+    - clean
+  ansible.builtin.command: >
+    {{ helm_binary }} uninstall {{ slurm_prometheus_release }}
+    --namespace {{ slurm_prometheus_namespace }} --ignore-not-found
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+  changed_when: true
+  failed_when: false
