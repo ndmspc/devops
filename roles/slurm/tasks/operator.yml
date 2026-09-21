@@ -1,0 +1,78 @@
+---
+- name: "Install the slurm-operator"
+  tags:
+    - install
+    - init
+    - apply
+  block:
+    - name: "Create cluster directory {{ ndmspc_cluster_dir }}"
+      ansible.builtin.file:
+        path: "{{ ndmspc_cluster_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: "Build the slurm-operator chart values"
+      ansible.builtin.set_fact:
+        slurm_operator_values: >-
+          {{ slurm_operator_values_base
+             | combine(slurm_operator_extra_values | default({}, true), recursive=True, list_merge='replace') }}
+      vars:
+        slurm_operator_values_base:
+          operator:
+            image:
+              repository: "{{ slurm_operator_image_registry }}/slurm-operator"
+          webhook:
+            image:
+              repository: "{{ slurm_operator_image_registry }}/slurm-operator-webhook"
+
+    - name: "Render the slurm-operator chart values"
+      ansible.builtin.template:
+        src: slurm-operator-values.yaml.j2
+        dest: "{{ slurm_operator_values_path }}"
+        mode: "0644"
+
+    - name: "Install the slurm-operator CRDs {{ slurm_chart_version | default('latest', true) }}"
+      ansible.builtin.command: >
+        {{ helm_binary }} upgrade --install {{ slurm_operator_crds_release }}
+        {{ slurm_crds_chart }}
+        {{ slurm_chart_version_arg }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: slurm_operator_crds_result
+      until: slurm_operator_crds_result.rc == 0
+      retries: "{{ slurm_helm_retries }}"
+      delay: "{{ slurm_helm_delay }}"
+      changed_when: true
+
+    - name: "Install the slurm-operator {{ slurm_chart_version | default('latest', true) }}"
+      ansible.builtin.command: >
+        {{ helm_binary }} upgrade --install {{ slurm_operator_release }}
+        {{ slurm_operator_chart }}
+        --namespace {{ slurm_operator_namespace }} --create-namespace
+        --values {{ slurm_operator_values_path }}
+        {{ slurm_chart_version_arg }}
+        {{ slurm_operator_namespaces_args }}
+        {{ slurm_operator_extra_args }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: slurm_operator_result
+      until: slurm_operator_result.rc == 0
+      retries: "{{ slurm_helm_retries }}"
+      delay: "{{ slurm_helm_delay }}"
+      changed_when: true
+
+    - name: "Wait for the slurm-operator"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} --namespace {{ slurm_operator_namespace }} rollout status
+        deployment/{{ slurm_operator_release }} --timeout=300s
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      changed_when: false
+
+    - name: "Wait for the slurm-operator webhook"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} --namespace {{ slurm_operator_namespace }} rollout status
+        deployment/{{ slurm_operator_release }}-webhook --timeout=300s
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      changed_when: false

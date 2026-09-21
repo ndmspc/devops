@@ -38,6 +38,7 @@ runtime (`podman` or `docker` — see `container_tool`) must be on the `PATH`, a
 | `certmanager` | cert-manager and the ACME ClusterIssuers (needed once `with_https`) |
 | `ndmspc` | The ndmspc server on Knative — optionally as the **room router** |
 | `keycloak`, `vault`, `velero`, `fluxcd`, `tekton`, `olm` | Optional extras, each behind its own `with_*` flag |
+| `slurm` | Slurm on Kubernetes via the [Slinky operator](https://slinky.schedmd.com/slurm-operator/) — operator + CRDs + a Slurm cluster, optionally login/accounting/metrics (`with_slurm`) |
 | `config` | Writes the per-run configuration snapshot (see below) |
 
 Most roles have their own README (`roles/<name>/README.md`) documenting their
@@ -61,23 +62,25 @@ runtime.
 ## Configuration file
 
 At the start of every run the play writes a snapshot of exactly the variables you
-overrode via `-e` to `config-<date>-<time>.yaml` in the directory where
-`ansible-playbook` was executed (e.g. `config-2026-09-09-143512.yaml`,
-gitignored). You can point it elsewhere with `-e config_file=/path/to/config.yaml`.
+overrode via `-e` to `configs/history/config-<date>-<time>.yaml` under the directory
+where `ansible-playbook` was executed (e.g.
+`configs/history/config-2026-09-09-143512.yaml`, gitignored); the directory is
+created when missing. You can point it elsewhere with
+`-e config_file=/path/to/config.yaml`.
 
 Use the snapshot on later runs so installs and applies share the same
-configuration:
+configuration (the end-of-run message prints the file's absolute path):
 
 ```
-ansible-playbook playbooks/local.yml --tags install -e @config-$(date +%F-%H%M%S).yaml
+ansible-playbook playbooks/local.yml --tags install -e @configs/history/config-2026-09-09-143512.yaml
 ```
 
-After the install, edit that file (e.g. bump `ndmspc_image` or switch
+After the install, edit that file (e.g. bump `ndmspc_version` or switch
 `istio_gateway_cert_issuer` to `letsencrypt`) and converge the running cluster
 with `--tags apply` — no reinstall:
 
 ```
-ansible-playbook playbooks/local.yml --tags apply -e @config-$(date +%F-%H%M%S).yaml
+ansible-playbook playbooks/local.yml --tags apply -e @configs/history/config-2026-09-09-143512.yaml
 ```
 
 The exported keys are controlled by `config_export_keys` /
@@ -178,6 +181,30 @@ What `apply` runs:
 Tags across the roles: `install`/`init` (deploy, remove + install), `apply`
 (lightweight in-place convergence), `clean` (remove what the role created),
 `verify` (check the deployed resources exist).
+
+## Verify a deployment
+
+```
+ansible-playbook playbooks/verify.yml -e @configs/kind.yaml
+```
+
+Runs against a cluster that is already deployed (it does not need this directory to
+have installed it) and only reads state, apart from one short batch job and one
+throwaway room, both removed at the end:
+
+1. the Slurm pods are Ready, and it prints the images they run
+2. a compute node is up and runs a job (`srun`), and whether it carries ndmspc + ROOT
+3. a batch job completes and its log can be read from the node it ran on
+4. a room opens, answers `/api/slurm/*` through the router, submits a job, reports it
+   COMPLETED and checks the job is recorded as the Slurm account the rooms submit as
+
+It stops at the first failed check with the fix to try - a node left `down`, a job
+held because slurmctld cannot resolve the submitting user, or a room job recorded as
+another user (the rooms submit over REST with the SlurmUser's token; see the `ndmspc`
+role). The room checks are skipped with a warning when the entry URL is not reachable
+from where you run it; point it at one with `-e ndmspc_domain=<hostname>
+-e ndmspc_external_port=<port>`. Each run opens its own room, so it never collides with
+a room you have open.
 
 ## Initialize the keycloak for local development
 

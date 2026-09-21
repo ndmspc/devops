@@ -1,0 +1,68 @@
+---
+# Package the vendored charts and push them to slurm_charts_oci_repo - an OCI chart
+# registry. Point it at a public GitLab project's registry and clusters pull the
+# charts anonymously: no chart CDN, no ghcr login. Driven by
+# playbooks/slurm-charts-publish.yml, which vendors the charts first.
+- name: "Publish the Slurm charts"
+  tags:
+    - publish
+  block:
+    - name: "Fail early without a destination chart registry"
+      when: slurm_charts_oci_repo | length == 0
+      ansible.builtin.fail:
+        msg: >
+          Set the destination, e.g.
+          -e slurm_charts_oci_repo=oci://registry.gitlab.com/ndmspc/ndmspc/charts
+          (credentials for the push come from GITLAB_USERNAME / GITLAB_TOKEN).
+
+    - name: "Create the publish directory"
+      ansible.builtin.file:
+        path: "{{ slurm_charts_publish_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: "Read the vendored chart versions"
+      ansible.builtin.set_fact:
+        slurm_charts_publish: >-
+          {{ slurm_charts_publish | default([]) + [{'name': item, 'version': slurm_chart_version}] }}
+      loop:
+        - slurm-operator-crds
+        - slurm-operator
+        - slurm
+      vars:
+        slurm_chart_version: >-
+          {{ (lookup('ansible.builtin.file', slurm_charts_root ~ '/' ~ item ~ '/Chart.yaml')
+              | from_yaml).version }}
+
+    - name: "Package the charts"
+      # helm package resolves the charts' local file:// dependencies from the
+      # vendored tree, so the operator-crds chart is packed in.
+      ansible.builtin.command:
+        cmd: "{{ helm_binary }} package {{ slurm_charts_root }}/{{ item.name }}"
+        chdir: "{{ slurm_charts_publish_dir }}"
+      loop: "{{ slurm_charts_publish }}"
+      loop_control:
+        label: "{{ item.name }}-{{ item.version }}"
+      changed_when: true
+
+    - name: "Log in to {{ slurm_charts_registry_host }}"
+      # Only needed to push: a public project's charts are pulled anonymously.
+      when: slurm_charts_registry_username | length > 0
+      ansible.builtin.command:
+        cmd: "{{ helm_binary }} registry login {{ slurm_charts_registry_host }} -u {{ slurm_charts_registry_username }} --password-stdin"
+        stdin: "{{ slurm_charts_registry_password }}"
+      no_log: true
+      changed_when: true
+
+    - name: "Push the charts to {{ slurm_charts_oci_repo }}"
+      ansible.builtin.command:
+        cmd: "{{ helm_binary }} push {{ slurm_charts_publish_dir }}/{{ item.name }}-{{ item.version }}.tgz {{ slurm_charts_oci_repo }}"
+      loop: "{{ slurm_charts_publish }}"
+      loop_control:
+        label: "{{ item.name }}-{{ item.version }}"
+      changed_when: true
+
+    - name: "Print the published charts"
+      ansible.builtin.debug:
+        msg: "{{ slurm_charts_oci_repo }}/{{ item.name }}:{{ item.version }}"
+      loop: "{{ slurm_charts_publish }}"

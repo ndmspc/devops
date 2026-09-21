@@ -1,0 +1,525 @@
+---
+# Verify a deployed ndmspc + Slurm stack on any cluster. The only things it changes are
+# one short batch job and one throwaway room, both removed at the end.
+#
+#   ansible-playbook playbooks/verify.yml -e @configs/kind.yaml
+#   ansible-playbook playbooks/verify.yml -e @configs/cern.yaml
+#
+# Checks, in order:
+#   1. the Slurm pods are Ready (and prints the images they came from)
+#   2. a compute node registered and can run a job (srun), plus whether it carries
+#      ndmspc + ROOT and which ndmspc version the worker reports
+#   3. a batch job runs and its log can be read from the node it ran on
+#   4. a room submits a job through the ndmspc HTTP API and its state reads back
+#      (skipped with a warning when the entry URL is unreachable from here)
+#
+# It fails with an actionable message on the two things that usually go wrong: a node
+# left down/drained, and a job held because slurmctld cannot resolve the submitting user
+# (see roles/slurm/README.md). Nothing here needs the slurm/ndmspc roles to be loaded,
+# so it works against a cluster you did not install from this directory.
+- name: "Verify the ndmspc + Slurm stack"
+  hosts: all
+  gather_facts: false
+  vars:
+    kubectl_binary: kubectl
+    kubeconfig: "{{ lookup('ansible.builtin.env', 'HOME') }}/.kube/config"
+    slurm_namespace: "slurm"
+    slurm_partition: "all"
+    ndmspc_namespace: "default"
+    ndmspc_room_param: "room"
+    ndmspc_room_router_enabled: true
+    # The room this run uses is picked in the first task ("Remember this run's room
+    # id"), not here: it has to be computed exactly once. A var holding a timestamp
+    # lookup is re-evaluated at every use, and the checks would then describe
+    # different rooms (and never find the one that was opened).
+    # What the room submits: an argument for ndmspc-run (the room's job wrapper).
+    ndmspc_verify_command: "--version"
+    # Seconds to let a job run, the timeout for the API calls, and the time to give a
+    # room to become routable (see the cold-start note at the room checks).
+    ndmspc_verify_job_timeout: 120
+    ndmspc_verify_room_timeout: 180
+    ndmspc_verify_http_timeout: 60
+    # External entry point. Taken from -e ndmspc_domain, else the kind/minikube
+    # sslip.io default; the port only applies to clusters reached through a node port.
+    with_cluster: ""
+    with_https: false
+    ndmspc_external_port: "8009"
+    ndmspc_verify_domain: >-
+      {{ ndmspc_domain if (ndmspc_domain | default('')) | trim | length > 0
+         else 'ndmspc.' ~ (with_cluster_ip | default('127.0.0.1')) ~ '.sslip.io' }}
+    ndmspc_verify_entry_url: >-
+      {{ 'https' if (with_https | default(false)) | bool else 'http' }}://{{ ndmspc_verify_domain }}{{
+         ':' ~ ndmspc_external_port if (with_cluster | default('')) in ['kind', 'minikube'] else '' }}
+
+  tasks:
+    - name: "Verify the stack"
+      block:
+        - name: "Remember this run's room id"
+          # A room of its own per run, so the checks never collide with a room you are
+          # using and never inherit a stale one. Short and alphanumeric: the server
+          # rejects other ids as 'Missing room id'. Set as a fact so it is evaluated
+          # once - a templated var would be re-evaluated at every use.
+          ansible.builtin.set_fact:
+            ndmspc_verify_room: "v{{ (lookup('ansible.builtin.pipe', 'date +%s') | int) % 100000 }}"
+
+        # ---------------------------------------------------------------- cluster
+        - name: "Read the cluster nodes"
+          ansible.builtin.command:
+            cmd: "{{ kubectl_binary }} get nodes --no-headers"
+          environment:
+            KUBECONFIG: "{{ kubeconfig }}"
+          register: ndmspc_verify_nodes
+          changed_when: false
+
+        - name: "Read the Slurm pods"
+          ansible.builtin.command:
+            cmd: >-
+              {{ kubectl_binary }} -n {{ slurm_namespace }} get pods
+              -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image,READY:.status.containerStatuses[0].ready,PHASE:.status.phase
+              --no-headers
+          environment:
+            KUBECONFIG: "{{ kubeconfig }}"
+          register: ndmspc_verify_pods
+          changed_when: false
+
+        - name: "The Slurm pods are ready"
+          vars:
+            ndmspc_verify_controller: >-
+              {{ (ndmspc_verify_pods.stdout_lines | select('search', 'controller') | list | first).split()[0] }}
+            ndmspc_verify_worker: >-
+              {{ (ndmspc_verify_pods.stdout_lines | select('search', 'worker') | list | first).split()[0] }}
+          ansible.builtin.assert:
+            that:
+              - ndmspc_verify_pods.stdout_lines | select('search', 'controller') | list | length > 0
+              - ndmspc_verify_pods.stdout_lines | select('search', 'worker') | list | length > 0
+              - ndmspc_verify_pods.stdout_lines | reject('search', 'true') | list | length == 0
+            fail_msg: "not every Slurm pod is Ready: {{ ndmspc_verify_pods.stdout_lines }}"
+            success_msg: "control plane ({{ ndmspc_verify_controller }}) and compute ({{ ndmspc_verify_worker }}) are Ready"
+
+        - name: "Show the images in use"
+          ansible.builtin.debug:
+            msg: "{{ ndmspc_verify_pods.stdout_lines }}"
+
+        - name: "Remember the controller and compute pod names"
+          # Discovered rather than assumed: the operator names the pods, and both the
+          # pod and the container names differ between charts.
+          ansible.builtin.set_fact:
+            slurm_controller_pod: >-
+              {{ (ndmspc_verify_pods.stdout_lines | select('search', 'controller') | list | first).split()[0] }}
+            slurm_worker_pod: >-
+              {{ (ndmspc_verify_pods.stdout_lines | select('search', 'worker') | list | first).split()[0] }}
+
+        - name: "Read the controller's containers"
+          ansible.builtin.command:
+            cmd: "{{ kubectl_binary }} -n {{ slurm_namespace }} get pod {{ slurm_controller_pod }} -o jsonpath={.spec.containers[*].name}"
+          environment:
+            KUBECONFIG: "{{ kubeconfig }}"
+          register: ndmspc_verify_controller_containers
+          changed_when: false
+
+        - name: "Read the compute node's containers"
+          ansible.builtin.command:
+            cmd: "{{ kubectl_binary }} -n {{ slurm_namespace }} get pod {{ slurm_worker_pod }} -o jsonpath={.spec.containers[*].name}"
+          environment:
+            KUBECONFIG: "{{ kubeconfig }}"
+          register: ndmspc_verify_worker_containers
+          changed_when: false
+
+        - name: "Remember which container to exec into"
+          vars:
+            ndmspc_verify_controller_names: "{{ ndmspc_verify_controller_containers.stdout.split() }}"
+            ndmspc_verify_worker_names: "{{ ndmspc_verify_worker_containers.stdout.split() }}"
+          ansible.builtin.set_fact:
+            slurm_controller_container: >-
+              {{ (ndmspc_verify_controller_names | select('search', 'slurmctld') | list | first)
+                 | default(ndmspc_verify_controller_names | first) }}
+            slurm_worker_container: >-
+              {{ (ndmspc_verify_worker_names | select('search', 'slurmd') | list | first)
+                 | default(ndmspc_verify_worker_names | first) }}
+
+        # ------------------------------------------------------------------- node
+        - name: "Read sinfo"
+          ansible.builtin.command:
+            cmd: >-
+              {{ kubectl_binary }} -n {{ slurm_namespace }} exec {{ slurm_controller_pod }} -c {{ slurm_controller_container }}
+              -- sinfo --partition={{ slurm_partition }} --noheader --format='%n %t'
+          environment:
+            KUBECONFIG: "{{ kubeconfig }}"
+          register: ndmspc_verify_sinfo
+          changed_when: false
+          failed_when: false
+
+        - name: "A compute node is usable"
+          when: ndmspc_verify_sinfo.rc | default(1) == 0
+          ansible.builtin.assert:
+            that:
+              - ndmspc_verify_sinfo.stdout_lines | length > 0
+              - ndmspc_verify_sinfo.stdout_lines | reject('search', '^(down|drain|draining|fail|invalid)') | list | length > 0
+            fail_msg: >-
+              no usable compute node ({{ ndmspc_verify_sinfo.stdout | default('') | trim }}).
+              A node left down by the operator is resumed with:
+              {{ kubectl_binary }} -n {{ slurm_namespace }} exec {{ slurm_controller_pod }} -c {{ slurm_controller_container }} --
+              scontrol update nodename=<node> state=resume
+            success_msg: "compute node(s): {{ ndmspc_verify_sinfo.stdout_lines | map('trim') | list }}"
+
+        - name: "Run a job on the compute node (srun)"
+          # shell (not command): kubectl exec needs the inner quoting and the command
+          # substitution to be interpreted on the compute node.
+          ansible.builtin.shell:
+            cmd: >-
+              {{ kubectl_binary }} -n {{ slurm_namespace }} exec {{ slurm_controller_pod }} -c {{ slurm_controller_container }}
+              -- srun --partition={{ slurm_partition }} -N1 bash -lc
+              "echo node=\$(hostname) slurmd=\$(slurmd -V) ndmspc-run=\$(command -v ndmspc-run || echo absent) root=\$(root-config --version 2>/dev/null || echo absent) ndmspc-rpm=\$(rpm -q --qf '%{VERSION}-%{RELEASE}' ndmspc 2>/dev/null || echo absent) ndmspc-version=\$(ndmspc-run --version 2>/dev/null)"
+          environment:
+            KUBECONFIG: "{{ kubeconfig }}"
+          register: ndmspc_verify_srun
+          changed_when: false
+          failed_when: false
+
+        - name: "The compute node runs jobs"
+          ansible.builtin.assert:
+            that:
+              - ndmspc_verify_srun.rc | default(1) == 0
+            fail_msg: "srun failed: {{ ndmspc_verify_srun.stdout | default('') }} {{ ndmspc_verify_srun.stderr | default('') }}"
+            success_msg: "{{ ndmspc_verify_srun.stdout | default('') | trim }}"
+
+        - name: "Read the ndmspc version the compute node carries"
+          # Parsed once here so the check and the summary agree. 'ndmspc-version=' is the
+          # last field on the line because its value ('ndmspc vX.Y.Z') contains a space.
+          ansible.builtin.set_fact:
+            ndmspc_verify_ndmspc_version: >-
+              {{ ndmspc_verify_srun.stdout | default('') | regex_findall('ndmspc-version=(.*)')
+                 | first | default('', true) | trim }}
+            ndmspc_verify_ndmspc_rpm: >-
+              {{ ndmspc_verify_srun.stdout | default('') | regex_findall('ndmspc-rpm=(\S+)')
+                 | first | default('', true) | trim }}
+
+        - name: "Is this the ndmspc worker image?"
+          ansible.builtin.debug:
+            msg: >-
+              {{ ('yes, ' ~ ndmspc_verify_ndmspc_version ~ ' + ROOT are on the compute node')
+                 if 'ndmspc-run=/usr' in (ndmspc_verify_srun.stdout | default(''))
+                 else 'no: the worker is not the ndmspc image, so jobs the room submits (ndmspc-run ...) will fail' }}
+
+        # -------------------------------------------------------------- batch job
+        - name: "Submit a batch job"
+          ansible.builtin.shell:
+            cmd: >-
+              {{ kubectl_binary }} -n {{ slurm_namespace }} exec {{ slurm_controller_pod }} -c {{ slurm_controller_container }}
+              -- sbatch --parsable --partition={{ slurm_partition }} --job-name=ndmspc-verify
+              --output=/tmp/ndmspc-verify-%j.out --wrap="hostname"
+          environment:
+            KUBECONFIG: "{{ kubeconfig }}"
+          register: ndmspc_verify_sbatch
+          changed_when: true
+
+        - name: "Wait for the batch job"
+          ansible.builtin.shell:
+            cmd: >-
+              {{ kubectl_binary }} -n {{ slurm_namespace }} exec {{ slurm_controller_pod }} -c {{ slurm_controller_container }}
+              -- sh -c "scontrol show job {{ ndmspc_verify_sbatch.stdout | trim }} 2>/dev/null | tr ' ' '\n' | grep -E '^(JobState|Reason|SystemComment)='"
+          environment:
+            KUBECONFIG: "{{ kubeconfig }}"
+          register: ndmspc_verify_job
+          changed_when: false
+          failed_when: false
+          until: >-
+            'COMPLETED' in (ndmspc_verify_job.stdout | default(''))
+            or 'FAILED' in (ndmspc_verify_job.stdout | default(''))
+            or 'JobHeld' in (ndmspc_verify_job.stdout | default(''))
+          retries: "{{ (ndmspc_verify_job_timeout / 5) | int }}"
+          delay: 5
+
+        - name: "The job is not held for identity reasons"
+          # The usual failure with an upstream control plane: slurmctld cannot resolve
+          # the submitting user, so it holds the job instead of running it.
+          ansible.builtin.assert:
+            that:
+              - "'JobHeld' not in (ndmspc_verify_job.stdout | default(''))"
+              - "'SystemComment=slurm_cred_create' not in (ndmspc_verify_job.stdout | default(''))"
+            fail_msg: >-
+              the job was held: {{ ndmspc_verify_job.stdout | default('') | trim }}.
+              slurmctld could not resolve the submitting user - run the submitters as an
+              account present in every image (e.g. slurm, uid 401) or give the cluster an
+              identity source (SSSD/LDAP). See roles/slurm/README.md.
+            success_msg: "job {{ ndmspc_verify_sbatch.stdout | trim }} is not held"
+
+        - name: "The batch job completed"
+          ansible.builtin.assert:
+            that:
+              - "'COMPLETED' in (ndmspc_verify_job.stdout | default(''))"
+            fail_msg: "job did not complete: {{ ndmspc_verify_job.stdout | default('') | trim }}"
+            success_msg: "job {{ ndmspc_verify_sbatch.stdout | trim }} completed"
+
+        - name: "Read the job's log from the node it ran on"
+          ansible.builtin.command:
+            cmd: >-
+              {{ kubectl_binary }} -n {{ slurm_namespace }} exec {{ slurm_worker_pod }} -c {{ slurm_worker_container }}
+              -- cat /tmp/ndmspc-verify-{{ ndmspc_verify_sbatch.stdout | trim }}.out
+          environment:
+            KUBECONFIG: "{{ kubeconfig }}"
+          register: ndmspc_verify_log
+          changed_when: false
+          failed_when: false
+
+        - name: "The log is readable on the compute node"
+          ansible.builtin.assert:
+            that:
+              - ndmspc_verify_log.rc | default(1) == 0
+              - (ndmspc_verify_log.stdout | default('')) | trim | length > 0
+            fail_msg: >-
+              could not read the job log from {{ slurm_worker_pod }}:
+              {{ ndmspc_verify_log.stderr | default('') | trim }}
+            success_msg: "job log on the compute node: {{ ndmspc_verify_log.stdout | default('') | trim }}"
+
+        # ------------------------------------------------------------------ room
+        - name: "Open a room through the entry URL"
+          when: ndmspc_room_router_enabled | default(false) | bool
+          ansible.builtin.uri:
+            url: "{{ ndmspc_verify_entry_url }}/api/room/open"
+            method: POST
+            # Built as a JSON string: a templated key inside a YAML mapping is not
+            # rendered, and the server then reports 'Missing room id'.
+            body: "{{ dict([[ndmspc_room_param, ndmspc_verify_room]]) | to_json }}"
+            headers:
+              Content-Type: application/json
+            return_content: true
+            validate_certs: false
+            timeout: "{{ ndmspc_verify_http_timeout }}"
+          register: ndmspc_verify_room_open
+          failed_when: false
+          changed_when: false
+
+        - name: "The room tests are skipped (entry URL not reachable from here)"
+          when:
+            - ndmspc_room_router_enabled | default(false) | bool
+            - ndmspc_verify_room_open.status | default(-1) | int == -1
+          ansible.builtin.debug:
+            msg: >-
+              {{ ndmspc_verify_entry_url }} is not reachable from here
+              ({{ ndmspc_verify_room_open.msg | default('connection failed') }}); skipping the room
+              test. Point ndmspc_domain / ndmspc_external_port at a reachable gateway to include it.
+
+        - name: "Submit a job through the room's Slurm API"
+          when:
+            - ndmspc_room_router_enabled | default(false) | bool
+            - ndmspc_verify_room_open.status | default(-1) | int != -1
+          block:
+            - name: "The room opened"
+              # The server answers 200 even when it refuses, so judge on the body: a
+              # successful open reports result=success and the room's service name.
+              ansible.builtin.assert:
+                that:
+                  - ndmspc_verify_room_open.status | default(0) | int == 200
+                  - (ndmspc_verify_room_open.content | default('')) is search('"result":"success"')
+                  - (ndmspc_verify_room_open.content | default('')) is search('ndmspc-room-')
+                fail_msg: >-
+                  opening room '{{ ndmspc_verify_room }}' failed (status
+                  {{ ndmspc_verify_room_open.status | default('?') }}):
+                  {{ ndmspc_verify_room_open.content | default('') | truncate(400) }}
+                success_msg: "room '{{ ndmspc_verify_room }}' is open: {{ ndmspc_verify_room_open.content | default('') | truncate(160) }}"
+
+            - name: "Wait until the room answers Slurm actions"
+              # Opening a room creates its Knative service; the pod starts on the first
+              # request, loads its macros (toolSlurm.C last, a few seconds), and reports
+              # its session to the router. Until then the router answers the request
+              # itself with {"error": "Unsupported action"}. Poll a read action, which
+              # also triggers that first scale-up, instead of submitting into the window.
+              ansible.builtin.uri:
+                url: "{{ ndmspc_verify_entry_url }}/api/slurm/jobs?{{ ndmspc_room_param }}={{ ndmspc_verify_room }}"
+                method: GET
+                status_code: [200]
+                return_content: true
+                validate_certs: false
+                timeout: "{{ ndmspc_verify_http_timeout }}"
+              register: ndmspc_verify_room_ready
+              until: (ndmspc_verify_room_ready.content | default('')) is search('"jobList"')
+              retries: "{{ (ndmspc_verify_room_timeout / 5) | int }}"
+              delay: 5
+              failed_when: false
+
+            - name: "The room answers through the router"
+              ansible.builtin.assert:
+                that:
+                  - (ndmspc_verify_room_ready.content | default('')) is search('"jobList"')
+                fail_msg: >-
+                  the router never handed /api/slurm/* to room '{{ ndmspc_verify_room }}' in
+                  {{ ndmspc_verify_room_timeout }}s; it kept answering:
+                  {{ ndmspc_verify_room_ready.content | default('') | truncate(300) }}.
+                  'Unsupported action' means the room did not take over the request: check that
+                  its pod started and loaded its macros
+                  ({{ kubectl_binary }} -n {{ ndmspc_namespace }} get pods, then logs on the
+                  ndmspc-room-{{ ndmspc_verify_room }} pod), and that the router can reach it
+                  ({{ kubectl_binary }} -n {{ ndmspc_namespace }} get revisions).
+                success_msg: "the room answers Slurm actions through the router"
+
+            - name: "Submit through the room's Slurm API"
+              ansible.builtin.uri:
+                url: "{{ ndmspc_verify_entry_url }}/api/slurm/submit?{{ ndmspc_room_param }}={{ ndmspc_verify_room }}"
+                method: POST
+                body_format: json
+                body:
+                  command: "{{ ndmspc_verify_command }}"
+                  options: { partition: "{{ slurm_partition }}", jobName: "ndmspc-verify-room" }
+                status_code: [200]
+                return_content: true
+                validate_certs: false
+                timeout: "{{ ndmspc_verify_http_timeout }}"
+              register: ndmspc_verify_submit
+              # A room that is still cold-starting answers 200 with an empty body
+              # through the router, so wait for an actual job id.
+              until: (ndmspc_verify_submit.content | default('')) is search('"jobId"')
+              retries: 12
+              delay: 5
+              failed_when: false
+
+            - name: "The API accepted the job"
+              # Judged on the raw body: the action is the room's own macro, so a
+              # missing macro (404) or a room without Slurm credentials (5xx) both
+              # show up here as a body without a jobId.
+              ansible.builtin.assert:
+                that:
+                  - ndmspc_verify_submit.status | default(0) | int == 200
+                  - (ndmspc_verify_submit.content | default('')) is search('"jobId"')
+                fail_msg: >-
+                  POST /api/slurm/submit failed (status
+                  {{ ndmspc_verify_submit.status | default('?') }}):
+                  {{ ndmspc_verify_submit.content | default('') | truncate(500) }}.
+                  A 404 means the room image carries no toolSlurm.C, a 5xx usually means
+                  the room's REST credentials are missing (see roles/ndmspc/README.md).
+                success_msg: "room submitted a job: {{ ndmspc_verify_submit.content | default('') | truncate(200) }}"
+
+            - name: "Wait for the room's job"
+              ansible.builtin.uri:
+                url: "{{ ndmspc_verify_entry_url }}/api/slurm/job?{{ ndmspc_room_param }}={{ ndmspc_verify_room }}"
+                method: POST
+                body_format: json
+                body: { id: "{{ ndmspc_verify_submit.json.jobId | default('') }}" }
+                status_code: [200]
+                return_content: true
+                validate_certs: false
+                timeout: "{{ ndmspc_verify_http_timeout }}"
+              register: ndmspc_verify_room_job
+              until: (ndmspc_verify_room_job.content | default('')) is search('COMPLETED|FAILED|CANCELLED')
+              retries: "{{ (ndmspc_verify_job_timeout / 5) | int }}"
+              delay: 5
+              failed_when: false
+
+            - name: "The room's job completed"
+              ansible.builtin.assert:
+                that:
+                  - (ndmspc_verify_room_job.content | default('')) is search('COMPLETED')
+                fail_msg: >-
+                  the job the room submitted did not complete:
+                  {{ ndmspc_verify_room_job.content | default('') | truncate(500) }}.
+                  PENDING with Reason=JobHeldAdmin means slurmctld could not resolve the
+                  submitting user (see roles/slurm/README.md).
+                success_msg: "the room's job completed"
+
+            - name: "Read the job's record on the controller"
+              # The room submits over REST as the SlurmUser account, so the job must be
+              # recorded as that account (uid 401) whatever uid the room itself runs as.
+              ansible.builtin.command:
+                cmd: >-
+                  {{ kubectl_binary }} -n {{ slurm_namespace }} exec {{ slurm_controller_pod }} -c {{ slurm_controller_container }}
+                  -- scontrol show job {{ ndmspc_verify_submit.json.jobId | default('') }} --json
+              environment:
+                KUBECONFIG: "{{ kubeconfig }}"
+              register: ndmspc_verify_job_record
+              changed_when: false
+              failed_when: false
+
+            - name: "The job ran as the Slurm account"
+              ansible.builtin.assert:
+                that:
+                  - >-
+                    (ndmspc_verify_job_record.stdout | default('')) is search('"user_name":\s*"slurm"')
+                    or (ndmspc_verify_job_record.stdout | default('')) is search('"user_id":\s*401')
+                fail_msg: >-
+                  job {{ ndmspc_verify_submit.json.jobId | default('?') }} is not recorded as
+                  '{{ ndmspc_slurm_rest_user | default('slurm') }}':
+                  {{ (ndmspc_verify_job_record.stdout | default('', true) | trim)
+                     or (ndmspc_verify_job_record.stderr | default('', true) | trim)
+                     or 'no output' }}.
+                  The rooms submit with the X-SLURM-USER-NAME / X-SLURM-USER-TOKEN headers:
+                  check that the token Secret is mounted in the room and that the macro
+                  sends them (see roles/ndmspc/README.md, "Slurm jobs").
+                success_msg: "job {{ ndmspc_verify_submit.json.jobId | default('?') }} ran as the Slurm account"
+
+      always:
+        - name: "Clean up: cancel the verification job"
+          when:
+            - ndmspc_verify_sbatch is defined
+            - ndmspc_verify_sbatch.stdout | default('') | trim | length > 0
+          ansible.builtin.command:
+            cmd: >-
+              {{ kubectl_binary }} -n {{ slurm_namespace }} exec {{ slurm_controller_pod }} -c {{ slurm_controller_container }}
+              -- scancel {{ ndmspc_verify_sbatch.stdout | trim }}
+          environment:
+            KUBECONFIG: "{{ kubeconfig }}"
+          changed_when: false
+          failed_when: false
+
+        - name: "Clean up: close the verification room"
+          when:
+            - ndmspc_room_router_enabled | default(false) | bool
+            - ndmspc_verify_room_open.status | default(-1) | int != -1
+          ansible.builtin.uri:
+            url: "{{ ndmspc_verify_entry_url }}/api/room/close"
+            method: DELETE
+            body: "{{ dict([[ndmspc_room_param, ndmspc_verify_room]]) | to_json }}"
+            headers:
+              Content-Type: application/json
+            validate_certs: false
+            timeout: "{{ ndmspc_verify_http_timeout }}"
+          register: ndmspc_verify_room_close
+          failed_when: false
+
+    # After the block, so it runs only when every check passed (a failed block skips the
+    # rest of the play) and after 'always' has deleted the room - the summary can then
+    # report the room as created, used and deleted rather than promising a later clean-up.
+    - name: "Verification summary"
+      # msg is a list rather than one folded string: debug prints each element on its own
+      # line, so the summary reads as a report instead of one wrapped line.
+      vars:
+        # NAME/IMAGE/READY/PHASE -> 'NAME  IMAGE  PHASE', dropped the padded columns.
+        ndmspc_verify_pod_rows: >-
+          {{ ndmspc_verify_pods.stdout_lines
+             | map('regex_replace', '^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)', '    \1  \2  \4')
+             | list }}
+        ndmspc_verify_summary: >-
+          {{ ['all checks passed on ' ~ inventory_hostname
+              ~ ' (Slurm namespace ' ~ slurm_namespace ~ ')']
+             + ['']
+             + ['  Slurm pods']
+             + ndmspc_verify_pod_rows
+             + ['']
+             + ['  control plane : ' ~ slurm_controller_pod
+                ~ ' (container ' ~ slurm_controller_container ~ ')']
+             + ['  compute node  : ' ~ (ndmspc_verify_sinfo.stdout | default('') | trim)]
+             + ['  srun          : ' ~ (ndmspc_verify_srun.stdout | default('') | trim)]
+             + ['  ndmspc worker : '
+                ~ ('yes, ndmspc + ROOT are on the compute node'
+                   if 'ndmspc-run=/usr' in (ndmspc_verify_srun.stdout | default(''))
+                   else 'no, jobs the room submits (ndmspc-run ...) will fail')]
+             + ['  ndmspc        : '
+                ~ ((ndmspc_verify_ndmspc_version | default('', true) | trim) or 'unknown')
+                ~ ' (package '
+                ~ ((ndmspc_verify_ndmspc_rpm | default('', true) | trim) or 'unknown') ~ ')']
+             + ['  batch job     : ' ~ (ndmspc_verify_sbatch.stdout | trim)
+                ~ ' completed, log read back from ' ~ slurm_worker_pod]
+             + (['  room ' ~ ndmspc_verify_room ~ '   : created, ran job '
+                 ~ (ndmspc_verify_submit.json.jobId | default('?'))
+                 ~ ' as ' ~ (ndmspc_slurm_rest_user | default('slurm')) ~ ' (uid 401), '
+                 ~ ('deleted'
+                    if (ndmspc_verify_room_close.status | default(0) | int) in [200, 204]
+                    else 'close failed (status '
+                       ~ (ndmspc_verify_room_close.status | default('?')) ~ ')')]
+                if (ndmspc_room_router_enabled | default(false) | bool)
+                   and (ndmspc_verify_room_open.status | default(-1) | int != -1)
+                else ['  room tests    : skipped'
+                   ~ (', ' ~ ndmspc_verify_entry_url ~ ' not reachable from here'
+                      if (ndmspc_room_router_enabled | default(false) | bool)
+                      else ' (ndmspc_room_router_enabled is false)')]) }}
+      ansible.builtin.debug:
+        msg: "{{ ndmspc_verify_summary }}"

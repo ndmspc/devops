@@ -7,7 +7,10 @@ applies the pinned upstream static release manifest (controller, cainjector and
 webhook); on clusters that already provide it (probe in
 `certmanager_namespace`, e.g. a platform-provided cert-manager in another
 namespace) it detects the controller deployment and only applies the
-ClusterIssuers. It does **not** request certificates itself — issuance happens
+ClusterIssuers. When it does install cert-manager it also enables Gateway API
+support, but only after probing for the `gateway.networking.k8s.io` CRDs
+(cert-manager refuses to start with that support enabled and the CRDs absent).
+It does **not** request certificates itself — issuance happens
 later via the external gateway (the knative role annotates the `knative-gateway`
 with `cert-manager.io/cluster-issuer`, see `istio_gateway_cert_issuer`).
 
@@ -20,6 +23,12 @@ gateway. `clean` only ever removes the issuers this role created.
 ## Requirements
 
 - A running cluster reachable via `kubeconfig` (`~/.kube/config`).
+- The `gateway.networking.k8s.io` CRDs for cert-manager's Gateway API support
+  (enabled automatically when the CRDs are present; the istio role installs
+  them and platforms like CERN provide them). cert-manager **exits at startup**
+  without them, so in `local.yml` istio runs first and this role enables that
+  support only after probing for the CRDs — a cluster without them still gets a
+  working cert-manager, just without the gateway features.
 - `certmanager_email` (Let's Encrypt account contact) when ACME ClusterIssuers
   are enabled — the role fails early if it is missing.
 - For http-01 issuance to succeed, the `ndmspc_domain` must be reachable on
@@ -55,8 +64,9 @@ issuance on staging. Override the list entirely with
 
 In `playbooks/local.yml` the role is gated by `with_certmanager`, which
 defaults to `with_https` (auto `true` for `with_cluster=cern`, since the
-external gateway then terminates TLS and requires cert-manager). Run it before
-istio/knative:
+external gateway then terminates TLS and requires cert-manager). It runs
+**after istio** (which installs the Gateway API CRDs cert-manager's gateway
+support needs) and **before knative** (which references the ClusterIssuers):
 
 ```bash
 ansible-playbook playbooks/local.yml --tags install -e with_cluster=cern \

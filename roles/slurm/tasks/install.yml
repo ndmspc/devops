@@ -1,0 +1,110 @@
+---
+- name: "Install the Slinky Slurm operator and cluster"
+  tags:
+    - install
+    - init
+    - apply
+  block:
+    - name: "Check the helm binary"
+      ansible.builtin.command: "{{ helm_binary }} version"
+      register: slurm_helm_version_result
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: "Fail when helm is missing"
+      ansible.builtin.fail:
+        msg: >
+          '{{ helm_binary }}' was not found on PATH. Install it with
+          'ansible-playbook playbooks/local.yml --tags install -e with_prerequisites=true'
+          (or put it on PATH) and re-run.
+      when: slurm_helm_version_result.rc | default(0) != 0
+
+    - name: "Ensure cert-manager for the slurm-operator webhook"
+      # The operator webhook signs its certificates with cert-manager. Reuse the
+      # certmanager role's install (pinned version + Gateway API auto-detection +
+      # webhook CA wait) with the ACME ClusterIssuers disabled, so no
+      # certmanager_email is required; a cluster-provided cert-manager is
+      # detected and left alone. On a plain cluster (no Gateway API CRDs)
+      # cert-manager is installed without the gateway config, which it needs
+      # only for the ACME flow and would otherwise refuse to start over.
+      when: slurm_ensure_certmanager | bool
+      tags:
+        - install
+        - init
+      block:
+        - name: "Check for an existing cert-manager"
+          kubernetes.core.k8s_info:
+            api_version: apps/v1
+            kind: Deployment
+            name: cert-manager
+            namespace: "{{ certmanager_namespace | default('cert-manager') }}"
+            kubeconfig: "{{ kubeconfig }}"
+          register: slurm_certmanager_check
+
+        - name: "Install cert-manager (ACME issuers disabled)"
+          when: slurm_certmanager_check.resources | length == 0
+          ansible.builtin.include_role:
+            name: certmanager
+            tasks_from: install.yml
+          vars:
+            certmanager_issuers: []
+
+    - name: "Log in to the chart registry"
+      when: slurm_registry_login | bool
+      ansible.builtin.include_tasks:
+        file: login.yml
+
+    - name: "Vendor the Slinky charts"
+      when: slurm_charts_dir | length > 0
+      ansible.builtin.include_tasks:
+        file: charts.yml
+
+    - name: "Build the mirror hint"
+      # No ghcr credentials are configured and the images still come from ghcr.io:
+      # if this network cannot reach ghcr.io (403 / ImagePullBackOff), mirror the
+      # images on a host that can and point the role at the mirror.
+      when:
+        - not (slurm_registry_login | bool)
+        - slurm_image_registry == 'ghcr.io/slinkyproject'
+      ansible.builtin.set_fact:
+        slurm_mirror_hint: >-
+          {% if (with_cluster | default('')) in ['kind', 'minikube'] -%}
+          ansible-playbook playbooks/slurm-mirror.yml -e with_cluster={{ with_cluster }}
+          (pushing into this cluster's local registry, localhost:{{ registry_port | default(5001) }});
+          then re-run with -e slurm_image_registry=localhost:{{ registry_port | default(5001) }}
+          -e slurm_alpine_image=localhost:{{ registry_port | default(5001) }}/alpine
+          {%- else -%}
+          ansible-playbook playbooks/slurm-mirror.yml -e slurm_mirror_registry=<registry>/<prefix>;
+          then re-run with -e slurm_image_registry=<registry>/<prefix>
+          -e slurm_alpine_image=<registry>/<prefix>/alpine
+          {%- endif %}
+
+    - name: "Remind how to install without a ghcr login"
+      when: slurm_mirror_hint is defined
+      ansible.builtin.debug:
+        msg: >-
+          No ghcr.io credentials (slurm_registry_login=false) and the Slurm images
+          are pulled from {{ slurm_image_registry }} (public, no token needed). If
+          this network cannot reach ghcr.io, mirror the images first:
+          {{ slurm_mirror_hint }}
+
+    - name: "Install the Slurm operator"
+      ansible.builtin.include_tasks:
+        file: operator.yml
+
+    - name: "Install the Slurm accounting database"
+      when: slurm_accounting_enabled | bool
+      ansible.builtin.include_tasks:
+        file: accounting.yml
+
+    - name: "Install Prometheus for Slurm metrics"
+      when:
+        - slurm_metrics_enabled | bool
+        - slurm_metrics_install_prometheus | bool
+      ansible.builtin.include_tasks:
+        file: prometheus.yml
+
+    - name: "Install the Slurm cluster"
+      ansible.builtin.include_tasks:
+        file: cluster.yml

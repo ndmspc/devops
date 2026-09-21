@@ -79,14 +79,33 @@
               {{ certmanager_deployment_info.resources[0].spec.template.spec.containers[0].args
                  | default([]) | select('match', '^--config=') | list | length > 0 }}
 
+        - name: "Probe for the Gateway API CRDs"
+          # cert-manager's Gateway API support (gateway-shim controller +
+          # gatewayHTTPRoute solver) needs these CRDs and the controller REFUSES
+          # TO START without them ("ExperimentalGatewayAPISupport is set to true
+          # ... install the gateway-api CRDs"), which would take all of
+          # cert-manager down and leave every Certificate unsigned. The istio
+          # role installs them (platforms like CERN provide them) and
+          # local.yml runs istio before this role; probe instead of assuming, so
+          # a cluster without them still gets a working cert-manager (just
+          # without the gateway features).
+          kubernetes.core.k8s_info:
+            api_version: apiextensions.k8s.io/v1
+            kind: CustomResourceDefinition
+            name: gateways.gateway.networking.k8s.io
+            kubeconfig: "{{ kubeconfig }}"
+          register: certmanager_gateway_api_crd_probe
+
         - name: "Enable cert-manager Gateway API support"
           # The gateway-shim controller (creates Certificates from Gateway
           # annotations, e.g. on the knative-gateway) is disabled by default
           # since cert-manager 1.15 and is enabled through the file-based
           # controller config (gatewayAPI.enabled), not a CLI flag. The pinned
           # upstream manifest does not set it, so add the config file and
-          # restart the controller once.
-          when: not certmanager_gateway_config_enabled
+          # restart the controller once (only when the CRDs above exist).
+          when:
+            - certmanager_gateway_api_crd_probe.resources | length > 0
+            - not certmanager_gateway_config_enabled
           block:
             - name: "Create the cert-manager controller config (gatewayAPI enabled)"
               kubernetes.core.k8s:

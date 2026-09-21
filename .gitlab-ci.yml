@@ -1,0 +1,107 @@
+---
+# The Slurm pieces the cluster side needs, published to this project's registry so a
+# deployment pulls them from one place - registry.gitlab.com/ndmspc/devops - with no
+# ghcr login and no chart CDN:
+#
+#   * the upstream Slinky images the chart runs (mirrored)   manual: slurm-mirror-images
+#   * the Slinky charts themselves (OCI)                     manual: slurm-charts
+#
+# The worker (compute node) image is NOT here: it is built and published by the
+# ndmspc project, because it is built FROM the ndmspc base image and carries ndmspc +
+# ROOT (registry.gitlab.com/ndmspc/ndmspc/slurmd:<tag>, automatic on its tags).
+#
+# Deploy against this with:
+#   -e slurm_image_registry=registry.gitlab.com/ndmspc/devops
+#   -e slurm_operator_image_registry=registry.gitlab.com/ndmspc/devops
+#   -e slurm_alpine_image=registry.gitlab.com/ndmspc/devops/alpine
+#   -e slurm_slurmd_image=registry.gitlab.com/ndmspc/ndmspc/slurmd:<tag>
+
+stages:
+  - images
+
+default:
+  tags:
+    - images
+
+variables:
+  # Tags of the upstream images the chart runs, and of the operator chart's images.
+  SLURM_IMAGE_TAG: "26.05-ubuntu26.04"
+  SLURM_OPERATOR_TAG: "1.2.2"
+  HELM_VERSION: "v4.3.0"
+
+# Manual: mirror the upstream Slinky images (and alpine) into this project's
+# registry, so clusters never pull from ghcr.io. They come from ghcr.io - set
+# GHCR_USERNAME/GHCR_TOKEN as masked variables when the runner needs to authenticate
+# (an anonymous pull gets a 403 from some networks).
+slurm-mirror-images:
+  stage: images
+  variables:
+    SLURM_MIRROR_SOURCE: "ghcr.io/slinkyproject"
+  script:
+    - |
+      if [ -n "$GHCR_USERNAME" ] && [ -n "$GHCR_TOKEN" ]; then
+        printf '%s' "$GHCR_TOKEN" | podman login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+      fi
+    - podman login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+    - |
+      set -eu
+      for image in slurmctld slurmd slurmrestd slurmdbd login; do
+        podman pull "$SLURM_MIRROR_SOURCE/$image:$SLURM_IMAGE_TAG"
+        podman tag "$SLURM_MIRROR_SOURCE/$image:$SLURM_IMAGE_TAG" "$CI_REGISTRY_IMAGE/$image:$SLURM_IMAGE_TAG"
+        podman push "$CI_REGISTRY_IMAGE/$image:$SLURM_IMAGE_TAG"
+      done
+      for image in slurm-operator slurm-operator-webhook; do
+        podman pull "$SLURM_MIRROR_SOURCE/$image:$SLURM_OPERATOR_TAG"
+        podman tag "$SLURM_MIRROR_SOURCE/$image:$SLURM_OPERATOR_TAG" "$CI_REGISTRY_IMAGE/$image:$SLURM_OPERATOR_TAG"
+        podman push "$CI_REGISTRY_IMAGE/$image:$SLURM_OPERATOR_TAG"
+      done
+      podman pull docker.io/library/alpine:latest
+      podman tag docker.io/library/alpine:latest "$CI_REGISTRY_IMAGE/alpine:latest"
+      podman push "$CI_REGISTRY_IMAGE/alpine:latest"
+    - |
+      echo "Mirrored the upstream images into $CI_REGISTRY_IMAGE:"
+      for image in slurmctld slurmd slurmrestd slurmdbd login; do echo "  $image:$SLURM_IMAGE_TAG"; done
+      for image in slurm-operator slurm-operator-webhook; do echo "  $image:$SLURM_OPERATOR_TAG"; done
+      echo "  alpine:latest"
+      echo "slurmd:$SLURM_IMAGE_TAG is the upstream (default) worker; the ndmspc-built"
+      echo "worker (ndmspc + ROOT) is registry.gitlab.com/ndmspc/ndmspc/slurmd:<tag>."
+  when: manual
+  allow_failure: true
+
+# Manual: publish the Slinky charts to this project's OCI chart registry, so
+# clusters pull them anonymously:
+#   helm show chart oci://registry.gitlab.com/ndmspc/devops/charts/slurm --version 1.2.2
+# Start it by hand and set SLURM_CHARTS_REF to the Slinky release to publish; the
+# charts keep their own version (v1.2.2 publishes 1.2.2).
+slurm-charts:
+  stage: images
+  variables:
+    SLURM_CHARTS_REF: "v1.2.2"
+  script:
+    - curl -fsSL "https://github.com/SlinkyProject/slurm-operator/archive/${SLURM_CHARTS_REF}.tar.gz" | tar xz
+    - curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar xz -C /tmp
+    - export PATH="/tmp/linux-amd64:$PATH"
+    - helm version --short
+    - cd slurm-operator-*/helm
+    # The operator chart declares the CRDs chart as a dependency (conditionally, but
+    # declared), so it has to be in charts/ or packaging and installing fail with
+    # "found in Chart.yaml, but missing in charts/ directory: slurm-operator-crds".
+    - mkdir -p slurm-operator/charts
+    - cp -r slurm-operator-crds slurm-operator/charts/
+    - helm package slurm-operator-crds slurm-operator slurm
+    - helm registry login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD"
+    - |
+      # Push each chart by its exact file name: a "<name>-*.tgz" glob also matches
+      # "<name>-<other>-<version>.tgz" (slurm-operator vs slurm-operator-crds) and
+      # helm then reads the second file as the remote.
+      for chart in slurm-operator-crds slurm-operator slurm; do
+        version=$(grep -m1 '^version:' "$chart/Chart.yaml" | awk '{print $2}')
+        helm push "${chart}-${version}.tgz" "oci://$CI_REGISTRY_IMAGE/charts"
+      done
+    - |
+      echo "Published charts for $SLURM_CHARTS_REF:"
+      for chart in slurm-operator-crds slurm-operator slurm; do
+        echo "  oci://$CI_REGISTRY_IMAGE/charts/$chart:$(grep -m1 '^version:' "$chart/Chart.yaml" | awk '{print $2}')"
+      done
+  when: manual
+  allow_failure: true

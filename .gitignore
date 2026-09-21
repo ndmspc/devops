@@ -1,3 +1,4 @@
-# Local configuration snapshots (config-<date>-<time>.yaml, written at the start of each run)
+# Local configuration snapshots (configs/history/config-<date>-<time>.yaml, written at the
+# start of each run) and the hand-written per-cluster profiles (configs/<cluster>.yaml)
 config-*.yaml
 configs/

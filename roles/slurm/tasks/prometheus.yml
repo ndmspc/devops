@@ -1,0 +1,37 @@
+---
+- name: "Install Prometheus (kube-prometheus-stack)"
+  tags:
+    - install
+    - init
+    - apply
+  block:
+    - name: "Add the prometheus-community helm repository"
+      ansible.builtin.command: >
+        {{ helm_binary }} repo add prometheus-community {{ slurm_prometheus_repo }}
+      changed_when: true
+
+    - name: "Update the helm repositories"
+      ansible.builtin.command: "{{ helm_binary }} repo update"
+      changed_when: true
+
+    - name: "Install {{ slurm_prometheus_chart }}"
+      ansible.builtin.command: >
+        {{ helm_binary }} upgrade --install {{ slurm_prometheus_release }}
+        prometheus-community/{{ slurm_prometheus_chart }}
+        --namespace {{ slurm_prometheus_namespace }} --create-namespace
+        {{ slurm_prometheus_version_arg }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: slurm_prometheus_result
+      until: slurm_prometheus_result.rc == 0
+      retries: "{{ slurm_helm_retries }}"
+      delay: "{{ slurm_helm_delay }}"
+      changed_when: true
+
+    - name: "Wait for the Prometheus operator"
+      ansible.builtin.command: >
+        {{ kubectl_binary }} --namespace {{ slurm_prometheus_namespace }} rollout status
+        deployment/{{ slurm_prometheus_release }}-operator --timeout=600s
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      changed_when: false

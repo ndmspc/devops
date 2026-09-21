@@ -1,0 +1,51 @@
+---
+# Copy the images the Slinky charts reference into a registry the cluster can
+# pull from. Run this on a host that CAN reach ghcr.io / docker.io - no ghcr
+# login is needed, the images are public.
+#
+# On kind/minikube it defaults to the cluster's own local registry
+# (localhost:<registry_port>), so nothing else is needed:
+#
+#   ansible-playbook playbooks/slurm-mirror.yml -e with_cluster=kind -e container_tool=podman
+#
+# then deploy with -e slurm_image_registry=localhost:5001
+# -e slurm_alpine_image=localhost:5001/alpine.
+#
+# For an external registry:
+#
+#   ansible-playbook playbooks/slurm-mirror.yml \
+#       -e slurm_mirror_registry=registry.example.com/slinky -e container_tool=podman
+#
+#   ansible-playbook playbooks/local.yml --tags install -e with_cluster=cern \
+#       -e with_slurm=true \
+#       -e slurm_image_registry=registry.example.com/slinky \
+#       -e slurm_alpine_image=registry.example.com/slinky/alpine
+#
+# The destination must be pullable by the cluster nodes - log in to it first when
+# it needs credentials. The kind/minikube local registry is already configured
+# for their nodes.
+- name: "Mirror the Slinky images"
+  hosts: all
+  gather_facts: true
+  vars:
+    ndmspc_env_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ndmspc/env"
+    # The mirror is not cluster specific; vendor the charts under <env>/mirror.
+    ndmspc_cluster_dir: "{{ ndmspc_env_dir }}/mirror"
+    container_tool: docker
+    # Used to pick the local registry default (localhost:<registry_port>).
+    with_cluster: ""
+    registry_port: 5001
+  tasks:
+    - name: "Vendor the Slinky charts (to resolve the operator image tag)"
+      # The operator/webhook images are tagged with the operator chart version.
+      # default(''): the role's variables are not loaded at play level yet, so this
+      # is only set when it was passed on the command line.
+      when: (slurm_operator_image_tag | default('')) | length == 0
+      ansible.builtin.include_role:
+        name: slurm
+        tasks_from: charts.yml
+
+    - name: "Mirror the Slinky images"
+      ansible.builtin.include_role:
+        name: slurm
+        tasks_from: mirror.yml

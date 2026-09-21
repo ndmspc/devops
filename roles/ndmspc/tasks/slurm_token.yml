@@ -1,0 +1,110 @@
+---
+# Slurm REST credentials for the pods that load toolSlurm.C (the rooms).
+#
+# The macro submits over HTTP to slurmrestd, identifying the request with the
+# X-SLURM-USER-NAME / X-SLURM-USER-TOKEN headers (AuthAltTypes=auth/jwt). A token
+# minted for the SlurmUser account makes the request *that* account's, so
+# slurmctld resolves the identity from its own NSS and slurmd runs the job as
+# uid 401 — whatever uid the room itself runs as, which is why the rooms no
+# longer need /etc/slurm, the cluster key or a sackd socket.
+#
+# SlurmUser and root are the only accounts allowed to mint a token for another
+# user, so the token is minted on the controller and published to this
+# namespace as a Secret the room skeleton mounts (a file, not an env var: the
+# token carries SlurmUser rights on the cluster). The router loads no Slurm
+# macro and is left untouched.
+- name: "Prepare the Slurm REST credentials for rooms"
+  tags:
+    - install
+    - init
+    - apply
+  block:
+    - name: "Look up the slurmrestd service"
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Service
+        namespace: "{{ ndmspc_slurm_namespace }}"
+        name: "{{ ndmspc_slurm_rest_service }}"
+        kubeconfig: "{{ kubeconfig }}"
+      register: ndmspc_slurm_rest_info
+
+    - name: "Fail when slurmrestd is missing"
+      # toolSlurm.C is loaded in the rooms, so without the REST endpoint every
+      # Slurm call would fail.
+      when: ndmspc_slurm_rest_info.resources | length == 0
+      ansible.builtin.fail:
+        msg: >
+          toolSlurm.C is loaded (with_slurm=true) but the Slurm REST service
+          {{ ndmspc_slurm_namespace }}/{{ ndmspc_slurm_rest_service }} was not
+          found. Install the cluster first, e.g.
+          'ansible-playbook playbooks/local.yml --tags install -e with_slurm=true',
+          and check with 'kubectl -n {{ ndmspc_slurm_namespace }} get svc'.
+
+    - name: "Mint a Slurm token for {{ ndmspc_slurm_rest_user }}"
+      # scontrol prints 'SLURM_JWT=<token>'; the lifespan is the 'infinite'
+      # keyword for the default never-expiring token (scontrol rejects
+      # 'lifespan=0') and seconds otherwise (a bounded lifespan would have to be
+      # re-minted before it lapses).
+      # no_log keeps the token out of the run log, so the outcome is judged by the
+      # two tasks below instead (they may quote stderr, never stdout).
+      ansible.builtin.command: >
+        {{ kubectl_binary }} --namespace {{ ndmspc_slurm_namespace }}
+        exec {{ ndmspc_slurm_controller_pod }} --
+        scontrol token username={{ ndmspc_slurm_rest_user }}
+        lifespan={{ ndmspc_slurm_token_lifespan_arg }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: ndmspc_slurm_token_result
+      changed_when: false
+      retries: 5
+      delay: 10
+      until: ndmspc_slurm_token_result.rc == 0
+      ignore_errors: true
+      no_log: true
+
+    - name: "Fail when the token could not be minted"
+      when: ndmspc_slurm_token_result.rc | default(1) != 0
+      ansible.builtin.fail:
+        msg: >
+          'scontrol token username={{ ndmspc_slurm_rest_user }}' on
+          {{ ndmspc_slurm_namespace }}/{{ ndmspc_slurm_controller_pod }} failed:
+          {{ ndmspc_slurm_token_result.stderr | default('', true) | trim | truncate(300) }}.
+          Check that the controller pod is running and that its image carries
+          scontrol ('kubectl -n {{ ndmspc_slurm_namespace }} exec
+          {{ ndmspc_slurm_controller_pod }} -- scontrol ping').
+
+    - name: "Extract the Slurm token"
+      # regex_search returns None when the pattern is absent, and None does not
+      # survive the `first` filter, so normalize it to an empty list first.
+      ansible.builtin.set_fact:
+        ndmspc_slurm_token: >-
+          {{ (ndmspc_slurm_token_result.stdout
+              | regex_search('SLURM_JWT=(\S+)', '\1') | default([], true) | first) | default('') }}
+      no_log: true
+
+    - name: "Fail without a Slurm token"
+      when: ndmspc_slurm_token | length == 0
+      ansible.builtin.fail:
+        msg: >
+          'scontrol token username={{ ndmspc_slurm_rest_user }}' on
+          {{ ndmspc_slurm_namespace }}/{{ ndmspc_slurm_controller_pod }} returned no
+          SLURM_JWT. Check that slurm.conf has AuthAltTypes=auth/jwt with
+          AuthAltParameters=jwt_key=... and that token creation is not disabled
+          (AuthAltParameters=disable_token_creation).
+
+    - name: "Publish the Slurm token to the rooms' namespace"
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: "{{ ndmspc_slurm_token_secret }}"
+            namespace: default
+          type: Opaque
+          # Construct the dict from a Jinja expression: Ansible templates
+          # dictionary values but not a key written literally in a module arg,
+          # so the key has to come from {<key-var>: <value-var>} to be resolved.
+          stringData: "{{ {ndmspc_slurm_token_key: ndmspc_slurm_token} }}"
+      no_log: true

@@ -7,16 +7,18 @@
     ndmspc_bin_dir: "{{ ndmspc_env_dir }}/bin"
     registry_cert_dir: "{{ ndmspc_env_dir }}/certs"
     # Configuration snapshot (config role): only your -e overrides are written
-    # to config-<date>-<time>.yaml at the start of the run; the reminder prints
-    # at the end (also on failure). config_file / config_export_keys live in
+    # to configs/history/config-<date>-<time>.yaml (under the directory the run
+    # was launched from) at the start of the run; the reminder prints at the end
+    # (also on failure). config_file / config_export_keys live in
     # roles/config/defaults.
     with_prerequisites: false
-    prerequisites: "kubectl,minikube,kind,kn,kn-quickstart,kn-func,flux,vault,k9s,lazygit,operator-sdk"
+    prerequisites: "kubectl,minikube,kind,kn,kn-quickstart,kn-func,flux,vault,k9s,lazygit,operator-sdk,helm"
     with_cluster: ""
     with_registry: false
     with_fluxcd: false
     with_knative: false
     with_ndmspc: false
+    with_slurm: false
     # External access scheme: false = http only (default), true = https on the
     # external gateway (requires cert-manager). kind/minikube use http on the
     # mapped host port; a real cluster (cern) terminates https on its
@@ -154,15 +156,31 @@
           ansible.builtin.import_role:
             name: tekton
 
+        - name: "Processing istio"
+          # Runs before certmanager: it installs the Gateway API CRDs that
+          # cert-manager's gateway support (and the knative net-gateway-api
+          # ingress) needs. cert-manager refuses to start without them, and the
+          # certmanager role only enables that support when the CRDs are present.
+          when: with_istio is defined and with_istio | bool
+          ansible.builtin.import_role:
+            name: istio
+
         - name: "Processing certmanager"
+          # After istio (its Gateway API CRDs) and before knative, which
+          # references the ClusterIssuers via the knative-gateway annotation.
           when: with_certmanager is defined and with_certmanager | bool
           ansible.builtin.import_role:
             name: certmanager
 
-        - name: "Processing istio"
-          when: with_istio is defined and with_istio | bool
+        - name: "Processing slurm"
+          # Slurm on Kubernetes via the Slinky operator (operator + CRDs + a
+          # Slurm cluster). Independent of knative/ndmspc; the operator webhook
+          # needs cert-manager, which the role installs itself when missing
+          # (ACME issuers disabled), so it works without with_https. After
+          # certmanager so it reuses the cert-manager installed there.
+          when: with_slurm is defined and with_slurm | bool
           ansible.builtin.import_role:
-            name: istio
+            name: slurm
 
         - name: "Processing knative"
           when: with_knative is defined and with_knative | bool

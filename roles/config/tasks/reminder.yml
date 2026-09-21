@@ -21,3 +21,10 @@
       when: >
         (with_https is defined and with_https | bool)
         and (knative_ingress is defined and knative_ingress == "istio")
+
+    - name: "Show the ndmspc release in use"
+      ansible.builtin.debug:
+        msg: >-
+          images: rooms {{ ndmspc_image | default('?') }}, Slurm compute nodes {{ slurm_slurmd_image | default('?') }}{{
+          ' (both pinned by ndmspc_version=' ~ ndmspc_version ~ ')' if (ndmspc_version | default('')) | length > 0 else '' }}
+      when: with_ndmspc | default(false) | bool
