@@ -18,6 +18,7 @@
     with_fluxcd: false
     with_knative: false
     with_ndmspc: false
+    with_keycloak: false
     with_slurm: false
     # External access scheme: false = http only (default), true = https on the
     # external gateway (requires cert-manager). kind/minikube use http on the
@@ -25,15 +26,24 @@
     # LoadBalancer. The public hostname is user-provided on real clusters
     # (-e ndmspc_domain=<hostname>).
     with_https: "{{ with_cluster == 'cern' }}"
-    # Ingress provider: kind/minikube default to kourier (no LoadBalancer);
-    # cern uses the istio (gateway-api) ingress fronted by a real LoadBalancer.
-    # ndmspc also forces istio: its room affinity is an Istio DestinationRule,
-    # which needs the istio ingress.
-    knative_ingress: "{{ 'istio' if (with_cluster == 'cern' or (with_ndmspc | default(false) | bool)) else 'kourier' }}"
+    # Ingress stack: 'istio' (the default) uses the istio (Gateway API) ingress
+    # for everything - Knative Serving and the keycloak HTTPRoute; 'nginx'
+    # is the opt-in alternative (kourier for Knative + the nginx ingress
+    # controller for plain Ingresses). Override with -e with_ingress=nginx.
+    with_ingress: "istio"
+    # Knative ingress follows the stack: istio -> gateway-api (istio), nginx ->
+    # kourier. ndmspc, cern and keycloak cannot run on the nginx stack (they
+    # need the istio ingress: the room-affinity DestinationRule, the gateway-api
+    # + cert-manager https flow, and the keycloak HTTPRoute); the fail-early
+    # tasks below reject those combos.
+    knative_ingress: "{{ 'istio' if (with_ingress | default('istio')) == 'istio' else 'kourier' }}"
     # with_istio defaults to false; it becomes true automatically when knative
     # is installed with the istio (gateway-api) ingress. Set it explicitly
     # (-e with_istio=true) to install istio on its own (extra vars win).
     with_istio: "{{ with_knative | bool and knative_ingress == 'istio' }}"
+    # nginx (a separate ingress controller) serves the opt-in nginx stack
+    # (with_ingress=nginx) only: keycloak always uses the istio gateway.
+    with_nginx_ingress: "{{ (with_ingress | default('istio')) == 'nginx' }}"
     # cert-manager (certmanager role) is required as soon as https is enabled
     # on the external gateway — auto true for all clusters. The role installs
     # cert-manager when the cluster does not provide it, and always creates the
@@ -124,6 +134,45 @@
             - apply
             - verify
 
+        - name: "Fail early when with_ingress=nginx conflicts with an istio-only component"
+          # ndmspc (whose room affinity is an Istio DestinationRule) and cern
+          # (gateway-api + cert-manager https flow) require the istio ingress;
+          # the nginx stack (kourier + nginx) cannot serve them. Check before
+          # any role runs so we do not deploy a broken ingress.
+          ansible.builtin.fail:
+            msg: >
+              with_ingress={{ with_ingress }} cannot be used with
+              {{ 'with_ndmspc=true' if (with_ndmspc | default(false) | bool) else ('with_cluster=' ~ with_cluster) }}:
+              it requires the istio (Gateway API) ingress. Use the default
+              with_ingress=istio, or drop the component.
+          when:
+            - (with_ingress | default('istio')) != 'istio'
+            - (with_ndmspc | default(false) | bool) or with_cluster == 'cern'
+          tags:
+            - install
+            - init
+            - apply
+            - verify
+
+        - name: "Fail early when keycloak is enabled without the istio gateway"
+          # keycloak is exposed through the istio (Gateway API) knative-gateway
+          # HTTPRoute (see roles/keycloak) - there is no nginx fallback. That
+          # gateway exists only when Knative is installed with the istio ingress,
+          # so check before any role runs to avoid a dangling HTTPRoute.
+          ansible.builtin.fail:
+            msg: >
+              with_keycloak=true requires the istio (Gateway API) knative-gateway:
+              run with the default with_ingress=istio and -e with_knative=true, or
+              drop keycloak.
+          when:
+            - with_keycloak | default(false) | bool
+            - not ((with_knative | default(false) | bool) and (knative_ingress | default('kourier')) == 'istio')
+          tags:
+            - install
+            - init
+            - apply
+            - verify
+
         - name: "Processing prerequisites"
           tags:
             - test
@@ -172,6 +221,19 @@
           ansible.builtin.import_role:
             name: certmanager
 
+        - name: "Processing knative"
+          when: with_knative is defined and with_knative | bool
+          ansible.builtin.import_role:
+            name: knative
+
+        - name: "Processing keycloak"
+          # Runs before slurm, and after knative: keycloak attaches an HTTPRoute
+          # to the knative-gateway the knative role creates (see roles/keycloak),
+          # so knative must already be up.
+          when: with_keycloak is defined and with_keycloak | bool
+          ansible.builtin.import_role:
+            name: keycloak
+
         - name: "Processing slurm"
           # Slurm on Kubernetes via the Slinky operator (operator + CRDs + a
           # Slurm cluster). Independent of knative/ndmspc; the operator webhook
@@ -181,11 +243,6 @@
           when: with_slurm is defined and with_slurm | bool
           ansible.builtin.import_role:
             name: slurm
-
-        - name: "Processing knative"
-          when: with_knative is defined and with_knative | bool
-          ansible.builtin.import_role:
-            name: knative
 
         - name: "Processing fluxcd"
           when: with_fluxcd is defined and with_fluxcd | bool
@@ -201,11 +258,6 @@
           when: with_vault is defined and with_vault | bool
           ansible.builtin.import_role:
             name: vault
-
-        - name: "Processing keycloak"
-          when: with_keycloak is defined and with_keycloak | bool
-          ansible.builtin.import_role:
-            name: keycloak
 
         - name: "Processing ndmspc"
           when: with_ndmspc is defined and with_ndmspc | bool

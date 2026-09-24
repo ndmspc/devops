@@ -69,30 +69,23 @@ spec:
           periodSeconds: 10
           timeoutSeconds: 5
           failureThreshold: 3
+# Expose keycloak through the knative istio-gateway (Gateway API). The gateway's
+# HTTP listener accepts any Host and allows routes from all namespaces, so a
+# plain HTTPRoute is enough - no separate (nginx) ingress controller. Reachable
+# on the knative external host port (kind/minikube: 8009 -> node 31080).
 ---
-apiVersion: networking.k8s.io/v1
-kind: Ingress
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
 metadata:
   name: keycloak
   namespace: keycloak
-  annotations:
-    nginx.ingress.kubernetes.io/proxy-buffer-size: "128k"
-    nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
-    nginx.ingress.kubernetes.io/ssl-redirect: "false"
-    nginx.ingress.kubernetes.io/force-ssl-redirect: "false"
 spec:
-  ingressClassName: nginx
-  tls:
-  - hosts:
+  parentRefs:
+    - name: {{ keycloak_gateway_name }}
+      namespace: {{ keycloak_gateway_namespace }}
+  hostnames:
     - "{{ keycloak_hostname }}"
   rules:
-  - host: "{{ keycloak_hostname }}"
-    http:
-      paths:
-      - path: /
-        pathType: Prefix
-        backend:
-          service:
-            name: keycloak
-            port:
-              number: 8080
+    - backendRefs:
+        - name: keycloak
+          port: 8080

@@ -5,3 +5,110 @@ keycloak_tmp_dir: "{{ keycloak_work_dir }}/keycloak"
 keycloak_config_path: "{{ keycloak_tmp_dir }}/keycloak.yaml"
 keycloak_image: "quay.io/keycloak/keycloak:26.5"
 keycloak_hostname: "keycloak.127.0.0.1.sslip.io"
+
+# How keycloak is exposed: always through the istio (Gateway API)
+# knative-gateway, with an HTTPRoute reaching it on the knative external host
+# port (kind/minikube: 8009 -> node 31080; see kind_config.yaml.j2). No separate
+# ingress controller (nginx) is installed for keycloak - the istio gateway must
+# be up (with_knative=true with the default istio ingress), which the playbook
+# enforces before installing keycloak.
+keycloak_gateway_name: "knative-gateway"
+keycloak_gateway_namespace: "{{ istio_install_namespace | default('istio-system') }}"
+keycloak_external_port: "8009"
+
+# Optional dev convenience: after installing keycloak, also create the dev realm
+# the Vite app logs in with (the same content the standalone
+# playbooks/keycloak-dev-init.yml configures). Off by default; enable it on a
+# local install with -e keycloak_dev_init=true. The settings below are the
+# playbook's defaults and can all be overridden with -e.
+keycloak_dev_init: false
+# Keycloak admin API, reached through the istio gateway (see
+# keycloak_external_port above).
+keycloak_dev_init_url: "http://{{ keycloak_hostname }}:{{ keycloak_external_port }}"
+keycloak_dev_init_admin_user: "admin"
+keycloak_dev_init_admin_password: "admin"
+# Realm and the public client the Vite app authenticates with.
+keycloak_dev_init_realm: "ndmspc-dev"
+keycloak_dev_init_client_id: "ndmspc-dev-client"
+# Access token lifespan in seconds (Keycloak's default is 300 = 5 minutes). The UI
+# refreshes the token in the background, so this is mostly a comfort setting; the
+# session as a whole is bounded by the SSO session timeouts.
+keycloak_dev_init_token_lifespan: 1800
+# Access-token audience required by the NDMSPC server (aud claim).
+keycloak_dev_init_token_audience: "ndmspc"
+# Vite dev server origin used for the client root/admin URL and redirect URIs.
+keycloak_dev_init_vite_url: "http://localhost:5173"
+# Test user created in the realm.
+keycloak_dev_init_username: "ndmspc"
+keycloak_dev_init_user_first: "Ndm"
+keycloak_dev_init_user_last: "Spc"
+keycloak_dev_init_user_email: "ndmspc-dev-user@ndmspc.io"
+keycloak_dev_init_user_password: "ndmspc"
+# How long to wait for the keycloak admin API to answer through the ingress.
+keycloak_dev_init_wait_retries: 30
+keycloak_dev_init_wait_delay: 5
+
+# Optional dev convenience: broker identity providers on the dev realm, so the
+# UI can offer each as its own sign-in button (kc_idp_hint). An entry is created
+# only when it is enabled — via `enabled: true`, or by listing its alias in
+# keycloak_dev_init_idps_enabled — and when its credentials are available, so a
+# run with no credentials reports what to set instead of failing.
+#
+# Credentials are read, in order, from: an inline client_id / client_secret on the
+# entry, then keycloak_dev_init_idps_env_file, then the environment variable named
+# by client_id_env / client_secret_env (so no secret is committed). Whichever
+# provider is enabled, register a client there whose redirect URI is
+#   {{ keycloak_dev_init_url }}/realms/{{ keycloak_dev_init_realm }}/broker/<alias>/endpoint
+#
+# Enable providers for a single run, by alias:
+#   ansible-playbook playbooks/keycloak-dev-init.yml \
+#     -e keycloak_dev_init_idps_enabled=cern
+keycloak_dev_init_idps_enabled: ""
+# Optional KEY=VALUE file holding the credentials, e.g. ~/.ndmspc/keycloak-idp.env
+# (values may be quoted; '~' and comments are handled). A provider whose two
+# variables are empty or missing is disabled - nothing is created for it.
+# roles/keycloak/files/idp.env.example lists every variable.
+keycloak_dev_init_idps_env_file: ""
+keycloak_dev_init_idps:
+  # Generic OpenID Connect provider - CERN needs its endpoints configured.
+  - alias: cern
+    label: CERN
+    provider_id: oidc
+    enabled: false
+    client_id_env: CERN_OIDC_CLIENT_ID
+    client_secret_env: CERN_OIDC_CLIENT_SECRET
+    # CERN SSO (Keycloak, realm "cern") - see
+    # https://auth.cern.ch/auth/realms/cern/.well-known/openid-configuration.
+    # An empty logoutUrl only ends the Keycloak session on logout; setting it
+    # hands the browser to CERN, which needs a matching post-logout redirect URI
+    # registered on the CERN client.
+    config:
+      authorizationUrl: "https://auth.cern.ch/auth/realms/cern/protocol/openid-connect/auth"
+      tokenUrl: "https://auth.cern.ch/auth/realms/cern/protocol/openid-connect/token"
+      userInfoUrl: "https://auth.cern.ch/auth/realms/cern/protocol/openid-connect/userinfo"
+      logoutUrl: ""
+      jwksUrl: "https://auth.cern.ch/auth/realms/cern/protocol/openid-connect/certs"
+      defaultScope: "openid profile email"
+      clientAuthMethod: "client_secret_post"
+      syncMode: "IMPORT"
+      useJwksUrl: "true"
+      validateSignature: "true"
+  # Keycloak's built-in social providers: only a client id/secret are needed.
+  - alias: google
+    label: Google
+    provider_id: google
+    enabled: false
+    client_id_env: GOOGLE_IDP_CLIENT_ID
+    client_secret_env: GOOGLE_IDP_CLIENT_SECRET
+  - alias: github
+    label: GitHub
+    provider_id: github
+    enabled: false
+    client_id_env: GITHUB_IDP_CLIENT_ID
+    client_secret_env: GITHUB_IDP_CLIENT_SECRET
+
+# Aliases to create: the entries marked enabled, plus the comma-separated
+# keycloak_dev_init_idps_enabled override.
+keycloak_dev_init_active_idps: >-
+  {{ (keycloak_dev_init_idps | selectattr('enabled') | map(attribute='alias') | list)
+     + (keycloak_dev_init_idps_enabled.split(',') | map('trim') | select | list) }}

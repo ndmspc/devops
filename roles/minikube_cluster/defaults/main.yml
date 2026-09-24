@@ -27,7 +27,11 @@ minikube_cluster_extra_mount_arg: ""
 # extraMountHostPath: "{{ ansible_facts['env']['HOME'] }}"
 # extraMountContainerPath: "/home"
 minikube_redirect_registry_name: "minikube-redirect-registry"
-with_ingress: true
+# Ingress stack selector (mirrors playbooks/local.yml): 'istio' (default) or
+# 'nginx'. with_nginx_ingress is the derived bool the tasks use to enable the
+# minikube nginx ingress addon.
+with_ingress: "istio"
+with_nginx_ingress: "{{ (with_ingress | default('istio')) == 'nginx' }}"
 with_metrics: true
 with_registry: true
 with_metallb: true

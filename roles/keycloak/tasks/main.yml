@@ -28,3 +28,11 @@
     wait_sleep: 1
     wait_timeout: 360
     kubeconfig: "{{ kubeconfig }}"
+
+- name: "Configure the keycloak dev realm/client/user"
+  # Optional: the same content the standalone playbooks/keycloak-dev-init.yml
+  # configures, run as part of the install when -e keycloak_dev_init=true.
+  when: keycloak_dev_init | bool
+  tags:
+    - install
+  ansible.builtin.import_tasks: dev_init.yml

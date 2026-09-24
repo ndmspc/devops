@@ -22,11 +22,52 @@
 #
 {% set ndmspc_slurm_client = ndmspc_http_slurm | bool %}
 {% set ndmspc_slurm_cmd = ndmspc_http_slurm | bool and ndmspc_args is undefined %}
+{# The pod profiles as the skeleton's `profiles`: built here and emitted with to_json, so the commas
+   and the quoting of the JSON below are never hand-managed. `| string` keeps a number a deployment
+   may have written (cpu_limit: 2) a quantity string, which is what Kubernetes expects. #}
+{% set ndmspc_room_profile_json = {} %}
+{% for ndmspc_profile_name, ndmspc_profile in ndmspc_room_profiles.items() %}
+{% set _ = ndmspc_room_profile_json.update({ndmspc_profile_name: {"resources": {
+  "requests": {"cpu": ndmspc_profile.cpu_request | string, "memory": ndmspc_profile.memory_request | string},
+  "limits": {"cpu": ndmspc_profile.cpu_limit | string, "memory": ndmspc_profile.memory_limit | string}}}}) %}
+{% endfor %}
 {% set ndmspc_room_mounts = [] %}
 {% set ndmspc_room_volumes = [] %}
 {% if ndmspc_slurm_client %}
 {% set _ = ndmspc_room_mounts.append({'name': 'slurm-token', 'mountPath': ndmspc_slurm_token_mount_path, 'readOnly': True}) %}
 {% set _ = ndmspc_room_volumes.append({'name': 'slurm-token', 'secret': {'secretName': ndmspc_slurm_token_secret}}) %}
+{% endif %}
+{# The room's environment: what the server itself needs, plus the VITE_* this deployment gives the
+   page at runtime (ndmspc_vite_env). Built as a list and emitted with to_json, so the commas and
+   the quoting of the JSON below are never hand-managed. #}
+{% set ndmspc_room_env = [{'name': 'NDMSPC_LOG_LEVEL', 'value': ndmspc_log_level}] %}
+{% if ndmspc_slurm_client %}
+{% set _ = ndmspc_room_env.extend([
+  {'name': 'NDMSPC_SLURM_REST_URL', 'value': ndmspc_slurm_rest_url},
+  {'name': 'NDMSPC_SLURM_REST_USER', 'value': ndmspc_slurm_rest_user},
+  {'name': 'NDMSPC_SLURM_REST_TOKEN_FILE', 'value': ndmspc_slurm_token_file}]) %}
+{% if ndmspc_slurm_rest_version | default('') | length > 0 %}
+{% set _ = ndmspc_room_env.append({'name': 'NDMSPC_SLURM_REST_VERSION', 'value': ndmspc_slurm_rest_version}) %}
+{% endif %}
+{% endif %}
+{% for ndmspc_vite_key, ndmspc_vite_value in (ndmspc_vite_env | default({})).items() %}
+{% set _ = ndmspc_room_env.append({'name': ndmspc_vite_key, 'value': ndmspc_vite_value}) %}
+{% endfor %}
+{# Bearer-token authentication, the same as the entry's: a room checks the tokens the page got
+   from the provider (see ndmspc_oidc_issuer in the role defaults). #}
+{% if ndmspc_oidc_issuer | default('') | length > 0 %}
+{% set _ = ndmspc_room_env.extend([
+  {'name': 'NDMSPC_OIDC_ISSUER', 'value': ndmspc_oidc_issuer},
+  {'name': 'NDMSPC_OIDC_AUDIENCE', 'value': ndmspc_oidc_audience}]) %}
+{% if ndmspc_oidc_ca_file | default('') | length > 0 %}
+{% set _ = ndmspc_room_env.append({'name': 'NDMSPC_OIDC_CA_FILE', 'value': ndmspc_oidc_ca_file}) %}
+{% endif %}
+{% if ndmspc_oidc_ca_path | default('') | length > 0 %}
+{% set _ = ndmspc_room_env.append({'name': 'NDMSPC_OIDC_CA_PATH', 'value': ndmspc_oidc_ca_path}) %}
+{% endif %}
+{% if ndmspc_oidc_allow_insecure_http | bool %}
+{% set _ = ndmspc_room_env.append({'name': 'NDMSPC_OIDC_ALLOW_INSECURE_HTTP', 'value': 'true'}) %}
+{% endif %}
 {% endif %}
 ---
 apiVersion: v1
@@ -39,6 +80,8 @@ data:
     {
       "routeParentRef": {"name": "knative-gateway", "namespace": "{{ istio_install_namespace | default('istio-system') }}"},
       "routeHostname": "{{ ndmspc_domain }}",
+      "defaultProfile": "{{ ndmspc_room_profile_default }}",
+      "profiles": {{ ndmspc_room_profile_json | to_json }},
       "serviceSpec": {
         "template": {
           "metadata": {
@@ -60,13 +103,7 @@ data:
                 "command": ["/bin/bash", "-c"],
                 "args": ["{{ ndmspc_server_args }}"],
 {% endif %}
-                "env": [
-                  {"name": "NDMSPC_LOG_LEVEL", "value": "{{ ndmspc_log_level }}"}{% if ndmspc_slurm_client %},
-                  {"name": "NDMSPC_SLURM_REST_URL", "value": "{{ ndmspc_slurm_rest_url }}"},
-                  {"name": "NDMSPC_SLURM_REST_USER", "value": "{{ ndmspc_slurm_rest_user }}"},
-                  {"name": "NDMSPC_SLURM_REST_TOKEN_FILE", "value": "{{ ndmspc_slurm_token_file }}"}{% if ndmspc_slurm_rest_version | default('') | length > 0 %},
-                  {"name": "NDMSPC_SLURM_REST_VERSION", "value": "{{ ndmspc_slurm_rest_version }}"}{% endif %}{% endif %}
-                ],
+                "env": {{ ndmspc_room_env | to_json }},
                 "ports": [{"containerPort": 8080}],
 {% if ndmspc_room_mounts | length > 0 %}
                 "volumeMounts": {{ ndmspc_room_mounts | to_json }},

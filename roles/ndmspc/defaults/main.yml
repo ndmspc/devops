@@ -15,11 +15,75 @@ ndmspc_room_skeleton_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-room-skelet
 # images move together; 'next' otherwise.
 ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:{{ ndmspc_version | default('next') }}"
 ndmspc_log_level: "DEBUG"
+# The pod profiles a room can be created with, written into the room skeleton as its `profiles` and
+# picked when the room is created (room/open's `profile`, the "Create room" dialog): the router welds
+# the chosen profile's resources onto the room's container. The names are free - small/medium/large
+# are just the ones this role ships - so a deployment can offer whatever sizes suit it, and one that
+# defines none gets rooms with no resources of their own (what every room had before profiles
+# existed). Requests are what the scheduler reserves per room, so they also decide whether a room can
+# be placed at all (room/open reports no_capacity with the scheduler's own message); limits are the
+# ceiling it may reach. A room is one pod (min-scale 0, max-scale 1), so these are per room, not per
+# user. Each value must be a valid Kubernetes quantity.
+ndmspc_room_profiles:
+  small:
+    cpu_request: "250m"
+    cpu_limit: "1"
+    memory_request: "256Mi"
+    memory_limit: "1Gi"
+  medium:
+    cpu_request: "500m"
+    cpu_limit: "2"
+    memory_request: "512Mi"
+    memory_limit: "2Gi"
+  large:
+    cpu_request: "1"
+    cpu_limit: "4"
+    memory_request: "1Gi"
+    memory_limit: "4Gi"
+# Which profile a room gets when nobody picks one. Must name one of the profiles above: a skeleton
+# that offers profiles with no default is refused by the router ("no defaultProfile to fall back on").
+ndmspc_room_profile_default: "small"
 # VITE_NDMSPC_API_SERVERS injected into the entry container: the | separated
 # server list the ngnt web frontend offers. "Prod" points at this deployment's
 # own external URL (/api path included — the app uses it as-is); "Devel" is the
 # frontend's local default. Override per environment with -e if needed.
 ndmspc_vite_api_servers: "Prod|{{ ndmspc_external_url }}/api,Devel|http://localhost:8080/api"
+# VITE_* settings this deployment gives the page at runtime, as name -> value:
+#
+#   ndmspc_vite_env:
+#     VITE_NDMSPC_SERVICES: "rooms,room,tools"
+#     VITE_NDMSPC_ROOM_URL: "{{ ndmspc_external_url }}"
+#
+# A page is built with its VITE_* values inlined, so an environment variable alone could not
+# change them. The server hands these to the page instead (as window.__NDMSPC_ENV__) and the app
+# prefers them over the ones built in, so a deployment sets any of them - for the entry and for
+# every room - without rebuilding the page. Only public values belong here: a VITE_* value is
+# visible to anyone who can load the page. See the README ("Runtime settings for the page").
+ndmspc_vite_env: {}
+# --- OIDC bearer authentication (the HTTP + WebSocket server) -----------------
+# When ndmspc_oidc_issuer is set, the server requires a bearer token on /api and on the
+# websocket, and verifies it against that issuer (discovery + JWKS at startup - a bad issuer
+# fails startup rather than falling back to anonymous). It is applied to the entry Service and
+# to every room, so both halves of a deployment check the same tokens.
+#
+# The page signs the user in and sends the resulting access token; the server turns it into the
+# caller's identity, which is what the room owner/admin rules then use (NDMSPC_ROOM_ADMINS).
+# The page's own provider settings are separate - see ndmspc_vite_env and the README.
+#
+# The issuer must be HTTPS (an http:// one is refused unless
+# ndmspc_oidc_allow_insecure_http, which is for local development only). The audience must be
+# what the provider actually puts in the token's `aud` claim: the client id when the provider
+# stamps that (CERN SSO puts the Client ID of the client that obtained the token in `aud`), or
+# the mapper's value when you configure the mapper yourself (the bundled Keycloak realm uses
+# `ndmspc`, see keycloak_dev_init_token_audience).
+ndmspc_oidc_issuer: ""
+ndmspc_oidc_audience: "ndmspc"
+# Optional: a CA bundle / a directory of hashed CA certificates, when the issuer's certificate
+# is not in the system trust store.
+ndmspc_oidc_ca_file: ""
+ndmspc_oidc_ca_path: ""
+# Local development only: allow an http:// issuer.
+ndmspc_oidc_allow_insecure_http: false
 # Public domain exposed via the DomainMapping.
 #   - kind/minikube: sslip.io default for local clusters.
 #   - real clusters (cern): MUST be set by the user via
@@ -78,6 +142,13 @@ ndmspc_room_skeleton_name: "ndmspc-room-skeleton"
 ndmspc_room_prefix: "ndmspc-room-"
 ndmspc_room_param: "room"
 ndmspc_room_idle_ttl: "1h"
+# Who may see every room and act on any of them, as the router's NDMSPC_ROOM_ADMINS:
+# comma-separated emails or user names. Everyone else is shown the rooms they created, and is
+# refused someone else's with code=not_owner. Empty means nobody is an admin. The router only
+# believes a caller that identifies itself (a verified OIDC/X509 identity, or the owner it
+# asserts), so with no authentication configured this filters what people see rather than what
+# they may have.
+ndmspc_room_admins: ""
 # --- Room backup / restore (file-based) -------------------------------------
 # The router's room/backup exports every room it tracks plus its session (which file was
 # open, its navigator and its drill-down - no ROOT data) as one JSON document, and

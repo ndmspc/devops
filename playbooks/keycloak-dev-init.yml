@@ -1,88 +1,13 @@
 ---
 - name: Configure Keycloak Realm and Client for Vite
+  # Configures an already-running keycloak. The tasks live in the keycloak role
+  # (roles/keycloak/tasks/dev_init.yml) so a local install can run the same
+  # content inline with -e with_keycloak=true -e keycloak_dev_init=true; the
+  # settings are the role's keycloak_dev_init_* defaults, overridable with -e.
   hosts: localhost
   gather_facts: false
-  vars:
-    # Keycloak Connection Details
-    keycloak_url: "http://keycloak.127.0.0.1.sslip.io:8008"
-    keycloak_user: "admin"
-    keycloak_password: "admin"
-    # Target Configuration
-    target_realm: "ndmspc-dev"
-    client_id: "ndmspc-dev-client"
-    # Access-token audience required by the NDMSPC server (aud claim)
-    token_audience: "ndmspc"
-    # Vite Default URL Configuration
-    vite_url: "http://localhost:5173"
-    # User Configuration
-    new_username: "ndmspc"
-    new_user_first: "Ndm"
-    new_user_last: "Spc"
-    new_user_email: "ndmspc-dev-user@ndmspc.io"
-    new_user_password: "ndmspc"
-
   tasks:
-    - name: Create or update Keycloak Realm
-      community.general.keycloak_realm:
-        auth_client_id: admin-cli
-        auth_keycloak_url: "{{ keycloak_url }}"
-        auth_realm: master
-        auth_username: "{{ keycloak_user }}"
-        auth_password: "{{ keycloak_password }}"
-        id: "{{ target_realm }}"
-        realm: "{{ target_realm }}"
-        enabled: true
-        state: present
-
-    - name: Create or update Keycloak Client for Vite App
-      community.general.keycloak_client:
-        auth_client_id: admin-cli
-        auth_keycloak_url: "{{ keycloak_url }}"
-        auth_realm: master
-        auth_username: "{{ keycloak_user }}"
-        auth_password: "{{ keycloak_password }}"
-        realm: "{{ target_realm }}"
-        client_id: "{{ client_id }}"
-        state: present
-        enabled: true
-        public_client: true
-        standard_flow_enabled: true
-        # URL Settings
-        root_url: "{{ vite_url }}"
-        base_url: "/"
-        admin_url: "{{ vite_url }}" # Set Admin URL
-        redirect_uris:
-          - "{{ vite_url }}/*"
-        web_origins:
-          - "+"
-        # Using attributes for fields not supported as direct parameters
-        attributes:
-          post.logout.redirect.uris: "+"
-        protocol_mappers:
-          - name: audience-ndmspc
-            protocol: openid-connect
-            protocolMapper: oidc-audience-mapper
-            config:
-              included.custom.audience: "{{ token_audience }}"
-              access.token.claim: true
-              id.token.claim: false
-
-    - name: Create Keycloak User
-      community.general.keycloak_user:
-        auth_client_id: admin-cli
-        auth_keycloak_url: "{{ keycloak_url }}"
-        auth_realm: master
-        auth_username: "{{ keycloak_user }}"
-        auth_password: "{{ keycloak_password }}"
-        realm: "{{ target_realm }}"
-        username: "{{ new_username }}"
-        firstName: "{{ new_user_first }}"
-        lastName: "{{ new_user_last }}"
-        email: "{{ new_user_email }}"
-        enabled: true
-        emailVerified: true
-        state: present
-        credentials:
-          - type: password
-            value: "{{ new_user_password }}"
-            temporary: true
+    - name: "Configure the keycloak dev realm/client/user"
+      ansible.builtin.import_role:
+        name: keycloak
+        tasks_from: dev_init.yml

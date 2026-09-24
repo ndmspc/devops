@@ -34,10 +34,9 @@
     - name: "Set default cluster plugins"
       ansible.builtin.set_fact:
         with_registry: true
-        # A separate ingress controller (nginx) is only needed when Knative
-        # Serving is not providing the ingress (kourier/istio gateway). When
-        # with_knative is set the ingress is handled by the Knative stack.
-        with_ingress: "{{ not (with_knative is defined and with_knative | bool) }}"
+        # The ingress stack (with_ingress 'istio'/'nginx' and the derived
+        # with_nginx_ingress) is a play-level setting (playbooks/local.yml); the
+        # role no longer forces a controller here.
         with_metrics: true
         with_dashboard: false
       tags:
@@ -49,12 +48,12 @@
     - install
   block:
     - name: "Adding ingress addon"
-      when: with_ingress is defined and with_ingress|bool
+      when: with_nginx_ingress | bool
       ansible.builtin.set_fact:
         minikube_cluster_addons_list: "{{ minikube_cluster_addons_list + ['ingress'] }}"
 
     - name: "Adding ingress-dns addon"
-      when: with_ingress is defined and with_ingress|bool
+      when: with_nginx_ingress | bool
       ansible.builtin.set_fact:
         minikube_cluster_addons_list: "{{ minikube_cluster_addons_list + ['ingress-dns'] }}"
 
