@@ -1,0 +1,175 @@
+---
+# Configure the dev realm, its public client (Vite) and a test user. Shared by
+# the standalone playbooks/keycloak-dev-init.yml and the keycloak role
+# (tasks/main.yml imports it when keycloak_dev_init is true), so a local install
+# can come up with keycloak already configured. Settings live in
+# roles/keycloak/defaults (keycloak_dev_init_*).
+
+- name: "Wait for the keycloak admin API at {{ keycloak_dev_init_url }}"
+  # The install task waits for the Deployment, but the ingress may need a moment
+  # before the admin API answers through it.
+  ansible.builtin.uri:
+    url: "{{ keycloak_dev_init_url }}/realms/master"
+    status_code: 200
+  register: keycloak_dev_init_ping
+  until: keycloak_dev_init_ping.status | default(0) == 200
+  retries: "{{ keycloak_dev_init_wait_retries }}"
+  delay: "{{ keycloak_dev_init_wait_delay }}"
+
+- name: "Create or update Keycloak Realm"
+  community.general.keycloak_realm:
+    auth_client_id: admin-cli
+    auth_keycloak_url: "{{ keycloak_dev_init_url }}"
+    auth_realm: master
+    auth_username: "{{ keycloak_dev_init_admin_user }}"
+    auth_password: "{{ keycloak_dev_init_admin_password }}"
+    id: "{{ keycloak_dev_init_realm }}"
+    realm: "{{ keycloak_dev_init_realm }}"
+    enabled: true
+    access_token_lifespan: "{{ keycloak_dev_init_token_lifespan }}"
+    state: present
+
+- name: "Create or update Keycloak Client for Vite App"
+  community.general.keycloak_client:
+    auth_client_id: admin-cli
+    auth_keycloak_url: "{{ keycloak_dev_init_url }}"
+    auth_realm: master
+    auth_username: "{{ keycloak_dev_init_admin_user }}"
+    auth_password: "{{ keycloak_dev_init_admin_password }}"
+    realm: "{{ keycloak_dev_init_realm }}"
+    client_id: "{{ keycloak_dev_init_client_id }}"
+    state: present
+    enabled: true
+    public_client: true
+    standard_flow_enabled: true
+    # URL Settings
+    root_url: "{{ keycloak_dev_init_vite_url }}"
+    base_url: "/"
+    admin_url: "{{ keycloak_dev_init_vite_url }}" # Set Admin URL
+    redirect_uris:
+      - "{{ keycloak_dev_init_vite_url }}/*"
+    web_origins:
+      - "+"
+    # Using attributes for fields not supported as direct parameters
+    attributes:
+      post.logout.redirect.uris: "+"
+    protocol_mappers:
+      - name: audience-ndmspc
+        protocol: openid-connect
+        protocolMapper: oidc-audience-mapper
+        config:
+          included.custom.audience: "{{ keycloak_dev_init_token_audience }}"
+          access.token.claim: true
+          id.token.claim: false
+
+- name: "Create Keycloak User"
+  community.general.keycloak_user:
+    auth_client_id: admin-cli
+    auth_keycloak_url: "{{ keycloak_dev_init_url }}"
+    auth_realm: master
+    auth_username: "{{ keycloak_dev_init_admin_user }}"
+    auth_password: "{{ keycloak_dev_init_admin_password }}"
+    realm: "{{ keycloak_dev_init_realm }}"
+    username: "{{ keycloak_dev_init_username }}"
+    firstName: "{{ keycloak_dev_init_user_first }}"
+    lastName: "{{ keycloak_dev_init_user_last }}"
+    email: "{{ keycloak_dev_init_user_email }}"
+    enabled: true
+    emailVerified: true
+    state: present
+    credentials:
+      - type: password
+        value: "{{ keycloak_dev_init_user_password }}"
+        temporary: true
+
+# Broker the identity providers listed in keycloak_dev_init_idps. An enabled
+# entry without credentials is reported with what to set instead of failing, and
+# no_log keeps the client secret out of the task output (at the cost of also
+# hiding module errors).
+- name: "Check the identity provider credentials file"
+  ansible.builtin.stat:
+    path: "{{ keycloak_dev_init_idps_env_file | expanduser }}"
+  register: keycloak_dev_init_idps_env_stat
+  when: keycloak_dev_init_idps_env_file | length > 0
+
+- name: "Identity provider credentials file not found"
+  # A wrong path would otherwise only show up as a cryptic lookup warning, with
+  # every provider quietly left disabled.
+  ansible.builtin.fail:
+    msg: >-
+      keycloak_dev_init_idps_env_file is set to '{{ keycloak_dev_init_idps_env_file }}',
+      but that file does not exist (copy roles/keycloak/files/idp.env.example).
+  when:
+    - keycloak_dev_init_idps_env_file | length > 0
+    - not keycloak_dev_init_idps_env_stat.stat.exists
+
+- name: "Identity provider enabled without credentials - skipping"
+  vars:
+    idp_env_file: "{{ keycloak_dev_init_idps_env_file | expanduser }}"
+    idp_client_id: >-
+      {{ item.client_id | default(
+           lookup('ini', item.client_id_env ~ ' file=' ~ idp_env_file ~ ' type=properties', errors='ignore')
+           | default('', true)
+           | trim | trim('"') | trim("'")
+           | default(lookup('env', item.client_id_env) | default('', true), true)
+         ) }}
+    idp_client_secret: >-
+      {{ item.client_secret | default(
+           lookup('ini', item.client_secret_env ~ ' file=' ~ idp_env_file ~ ' type=properties', errors='ignore')
+           | default('', true)
+           | trim | trim('"') | trim("'")
+           | default(lookup('env', item.client_secret_env) | default('', true), true)
+         ) }}
+  ansible.builtin.debug:
+    msg:
+      - "Identity provider '{{ item.alias }}' is enabled, but its client id/secret are empty, so it is left disabled."
+      - "Provide {{ item.client_id_env }} / {{ item.client_secret_env }}, either in the environment, in a KEY=VALUE file passed as -e keycloak_dev_init_idps_env_file=<file>, or inline on the entry (see roles/keycloak/files/idp.env.example)."
+      - "Register a client whose redirect URI is {{ keycloak_dev_init_url }}/realms/{{ keycloak_dev_init_realm }}/broker/{{ item.alias }}/endpoint, then re-run:"
+      - "  ansible-playbook playbooks/keycloak-dev-init.yml -e keycloak_dev_init_idps_enabled={{ item.alias }}"
+      - "keycloak_dev_init_url is http://{{ keycloak_hostname }}:{{ keycloak_external_port }} (the istio gateway host port; override with -e keycloak_external_port=<port> to match your install)."
+  loop: "{{ keycloak_dev_init_idps }}"
+  loop_control:
+    label: "{{ item.alias }}"
+  when:
+    - item.alias in keycloak_dev_init_active_idps
+    - not (idp_client_id and idp_client_secret)
+
+- name: "Create or update identity provider"
+  vars:
+    idp_env_file: "{{ keycloak_dev_init_idps_env_file | expanduser }}"
+    idp_client_id: >-
+      {{ item.client_id | default(
+           lookup('ini', item.client_id_env ~ ' file=' ~ idp_env_file ~ ' type=properties', errors='ignore')
+           | default('', true)
+           | trim | trim('"') | trim("'")
+           | default(lookup('env', item.client_id_env) | default('', true), true)
+         ) }}
+    idp_client_secret: >-
+      {{ item.client_secret | default(
+           lookup('ini', item.client_secret_env ~ ' file=' ~ idp_env_file ~ ' type=properties', errors='ignore')
+           | default('', true)
+           | trim | trim('"') | trim("'")
+           | default(lookup('env', item.client_secret_env) | default('', true), true)
+         ) }}
+  community.general.keycloak_identity_provider:
+    auth_client_id: admin-cli
+    auth_keycloak_url: "{{ keycloak_dev_init_url }}"
+    auth_realm: master
+    auth_username: "{{ keycloak_dev_init_admin_user }}"
+    auth_password: "{{ keycloak_dev_init_admin_password }}"
+    realm: "{{ keycloak_dev_init_realm }}"
+    alias: "{{ item.alias }}"
+    display_name: "{{ item.label | default(item.alias) }}"
+    provider_id: "{{ item.provider_id }}"
+    enabled: true
+    trust_email: true
+    state: present
+    config: "{{ (item.config | default({})) | combine({'clientId': idp_client_id, 'clientSecret': idp_client_secret}) }}"
+  loop: "{{ keycloak_dev_init_idps }}"
+  loop_control:
+    label: "{{ item.alias }}"
+  when:
+    - item.alias in keycloak_dev_init_active_idps
+    - idp_client_id | length > 0
+    - idp_client_secret | length > 0
+  no_log: true

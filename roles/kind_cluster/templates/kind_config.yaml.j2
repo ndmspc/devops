@@ -6,7 +6,7 @@ networking:
   # (127.0.0.1) for security reasons. However it is possible to change this.
   apiServerAddress: "{{ kind_cluster_apiServerAddress }}"
   apiServerPort: 6443
-{% if with_ingress|bool == true %}
+{% if with_nginx_ingress | bool %}
   ipFamily: ipv4
 {% endif %}
 {% if with_registry|bool == true %}

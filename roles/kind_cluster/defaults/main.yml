@@ -23,7 +23,11 @@ kind_metallb_ip_range: "172.19.255.1-172.19.255.250"
 kund_cluster_install_retries: 1
 kind_config_path: "{{ ndmspc_cluster_dir }}/kind_config.yaml"
 kind_config_map_registry_path: "{{ ndmspc_cluster_dir }}/kind_config_map_registry.yaml"
-with_ingress: false
+# Ingress stack selector (mirrors playbooks/local.yml): 'istio' (default) or
+# 'nginx'. with_nginx_ingress is the derived bool the tasks/templates use to
+# install the nginx ingress controller.
+with_ingress: "istio"
+with_nginx_ingress: "{{ (with_ingress | default('istio')) == 'nginx' }}"
 with_metrics: false
 with_registry: false
 metrics_server_version: 0.7.2

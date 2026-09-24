@@ -24,7 +24,7 @@
         - install
 
     - name: "Apply_kustomize"
-      when: with_ingress|bool or with_metrics|bool
+      when: with_nginx_ingress | bool or with_metrics | bool
       tags:
         # - clean
         - install

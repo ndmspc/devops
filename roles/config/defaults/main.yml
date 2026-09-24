@@ -18,8 +18,10 @@ config_export_keys:
   - with_cluster
   - with_knative
   - with_ndmspc
+  - with_keycloak
+  - keycloak_dev_init
   - container_tool
-  - knative_ingress
+  - with_ingress
   - knative_eventing_enabled
   - with_registry
   - registry_port
@@ -42,6 +44,10 @@ config_export_keys:
   - ndmspc_disable_http2
   - ndmspc_web_container_concurrency
   - ndmspc_room_max_connections
+  # The pod sizes rooms can be created at: a deployment's own choice of sizes is worth recording
+  # with its configuration, so a later apply recreates the same rooms (see roles/ndmspc/README.md).
+  - ndmspc_room_profiles
+  - ndmspc_room_profile_default
   - ndmspc_room_router_enabled
   - ndmspc_room_param
   - ndmspc_room_prefix
@@ -71,8 +77,10 @@ config_export_defaults:
   with_cluster: ""
   with_knative: false
   with_ndmspc: false
+  with_keycloak: false
+  keycloak_dev_init: false
   container_tool: "docker"
-  knative_ingress: "{{ 'istio' if (with_cluster == 'cern' or (with_ndmspc | default(false) | bool)) else 'kourier' }}"
+  with_ingress: "istio"
   knative_eventing_enabled: false
   with_registry: false
   registry_port: "5001"
@@ -90,6 +98,24 @@ config_export_defaults:
   ndmspc_disable_http2: "{{ (knative_ingress | default('kourier')) == 'kourier' }}"
   ndmspc_web_container_concurrency: "100"
   ndmspc_room_max_connections: "100"
+  # Mirrors roles/ndmspc/defaults/main.yml: a deployment that leaves the sizes alone exports nothing.
+  ndmspc_room_profiles:
+    small:
+      cpu_request: "250m"
+      cpu_limit: "1"
+      memory_request: "256Mi"
+      memory_limit: "1Gi"
+    medium:
+      cpu_request: "500m"
+      cpu_limit: "2"
+      memory_request: "512Mi"
+      memory_limit: "2Gi"
+    large:
+      cpu_request: "1"
+      cpu_limit: "4"
+      memory_request: "1Gi"
+      memory_limit: "4Gi"
+  ndmspc_room_profile_default: "small"
   ndmspc_room_router_enabled: false
   ndmspc_room_param: "room"
   ndmspc_room_prefix: "ndmspc-room-"

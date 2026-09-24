@@ -8,17 +8,17 @@ With `ndmspc_room_router_enabled` it deploys the **room router** instead: an
 always-on entry Service that creates one Knative Service per room on demand and
 writes one `HTTPRoute` per room, so the gateway routes `?room=<id>` straight to
 that room — every room gets its own instance (see *Room router*). It needs the
-istio/gateway-api ingress; the playbook forces `knative_ingress=istio` when
-`with_ndmspc=true`.
+istio/gateway-api ingress; the playbook requires `with_ingress=istio` (the
+default) when `with_ndmspc=true` and fails early otherwise.
 
 ## Requirements
 
 - Knative Serving installed (see the `knative` role).
 - `kubectl` + a reachable cluster.
 - The room router additionally needs the istio/gateway-api ingress (it writes
-  `HTTPRoute`s). The playbook default forces this: with `with_ndmspc=true`,
-  `knative_ingress` becomes `istio` (like the `cern` profile), so `with_istio`
-  installs Istio automatically.
+  `HTTPRoute`s). The default `with_ingress=istio` provides it: with
+  `with_ndmspc=true` `with_istio` installs Istio automatically, and the playbook
+  fails early if `with_ingress=nginx` is used instead.
 
 ## Room router (one Service per room)
 
@@ -37,6 +37,14 @@ Objects the role creates (in `default`):
   `revisions` (for the per-room replica count in `room/list`), and read `pods`
   (a room whose pod the scheduler cannot place is reported as `code=no_capacity`
   with the scheduler's own message, instead of a timeout that names no cause).
+- `ClusterRole`/`ClusterRoleBinding` `ndmspc-router` — read-only, cluster-wide:
+  `nodes` (`get`, `list`) and `pods` (`list`). `room/capacity` reports what the
+  cluster has (the nodes' allocatable) against what everything already reserves
+  (the requests of every pod), which is the arithmetic the scheduler does and the
+  number that decides whether another room can start. Without it the router says
+  `complete=false` rather than a figure it cannot stand behind; the rooms panel
+  then names the missing grant. Nothing else leaves the namespace, and no verb
+  it grants is a write.
 - `ndmspc-room-skeleton` ConfigMap — the room skeleton (`room-skeleton.json`)
   the router clones, so the role owns the room shape (image, env, autoscaling,
   securityContext).
@@ -74,8 +82,10 @@ the gateway would route that call to the room instead of the router.
 4. Build the room HTTPRoute — `?<param>=<id>` (Exact) → the ready revision with
    the `Knative-Serving-Namespace`/`-Revision` headers — and create/merge-patch
    it. The pinned revision is refreshed on every `open`.
-5. Return `{"result":"success","payload":{room,name,revision,url,ttl}}`. The
-   client then navigates/connects to `url` (`<NDMSPC_ROOM_URL_BASE>/?<param>=<id>`);
+5. Return `{"result":"success","payload":{room,name,revision,url,access,ttl}}`. The
+   `url` carries the room's **read-write** access token (`?<param>=<id>&token=<rw>`), and
+   `access` reports both tokens (`{"rw":...,"ro":...}`); the client then navigates/connects to
+   `url` (`<NDMSPC_ROOM_URL_BASE>/?<param>=<id>&token=<rw>`);
    later requests that carry `?<param>=<id>` are routed by the gateway straight
    to the room, so HTTP and WebSocket co-locate.
 
@@ -101,9 +111,9 @@ BASE=http://ndmspc.127.0.0.1.sslip.io:8009        # = ndmspc_external_url
 # waits for it to become ready, and returns the URL to use for it.
 curl -s -X POST -H 'Content-Type: application/json' \
      -d '{"room":"abcd123"}' "$BASE/api/room/open"
-# {"payload":{"name":"ndmspc-room-abcd123","param":"room",
+# {"payload":{"access":{"ro":"<hex>","rw":"<hex>"},"name":"ndmspc-room-abcd123","param":"room",
 #             "revision":"ndmspc-room-abcd123-00001","room":"abcd123","ttl":3600,
-#             "url":"http://ndmspc.127.0.0.1.sslip.io:8009/?room=abcd123"},
+#             "url":"http://ndmspc.127.0.0.1.sslip.io:8009/?room=abcd123&token=<rw>"},
 #  "result":"success"}
 
 # List the rooms the router is tracking, with their live state.
@@ -277,17 +287,22 @@ action) was removed and will be redone later.
 The **router** loads no Slurm macro, so it gets neither the token nor the REST variables.
 
 ```bash
+# A room created with access tokens serves nothing without one, so every call into it carries
+# the read-write token from room/open's `access.rw` (here in `$TOKEN`). `?token=` is the method
+# this server always accepts; a script may send `X-NDMSPC-Room-Token: <rw>` instead.
+TOKEN=<rw from room/open's payload.access.rw>
+
 # Submit: runs ndmspc-run <command> unless you pass "script" instead.
-curl -s -XPOST "$URL/api/slurm/submit?$PARAM" -H 'Content-Type: application/json' \
+curl -s -XPOST "$URL/api/slurm/submit?$PARAM&token=$TOKEN" -H 'Content-Type: application/json' \
   -d '{"command":"root -b -q myMacro.C","options":{"partition":"all","jobName":"fit"}}'
 # {"command":"sbatch --parsable --partition=all --job-name=fit /usr/bin/ndmspc-run '...'",
 #  "jobId":"42","output":"42\n","result":"success"}
 
-curl -s "$URL/api/slurm/jobs?$PARAM"                 # squeue --json   -> jobList
+curl -s "$URL/api/slurm/jobs?$PARAM&token=$TOKEN"    # squeue --json   -> jobList
 # job detail/cancel take the id in the BODY (the query only carries the room):
-curl -s -XPOST -H 'Content-Type: application/json' -d '{"id":"42"}' "$URL/api/slurm/job?$PARAM"
-curl -s -XDELETE -H 'Content-Type: application/json' -d '{"id":"42"}' "$URL/api/slurm/job?$PARAM"
-curl -s "$URL/api/slurm/nodes?$PARAM"                # sinfo --json    -> nodes/partitions
+curl -s -XPOST -H 'Content-Type: application/json' -d '{"id":"42"}' "$URL/api/slurm/job?$PARAM&token=$TOKEN"
+curl -s -XDELETE -H 'Content-Type: application/json' -d '{"id":"42"}' "$URL/api/slurm/job?$PARAM&token=$TOKEN"
+curl -s "$URL/api/slurm/nodes?$PARAM&token=$TOKEN"   # sinfo --json    -> nodes/partitions
 ```
 
 `NDMSPC_SLURM_{SBATCH,SQUEUE,SCONTROL,SACCT,SCANCEL,SINFO}` override the binaries and
@@ -301,6 +316,11 @@ curl -s "$URL/api/slurm/nodes?$PARAM"                # sinfo --json    -> nodes/
 | `ndmspc_image` | `registry.gitlab.com/ndmspc/ndmspc/base:next` (or `:<ndmspc_version>` when that is set) | Container image (its built-in entrypoint runs the server). Setting `ndmspc_version` pins it and the Slurm worker image together (the CI publishes base and slurmd from the same tag) |
 | `ndmspc_log_level` | `DEBUG` | `NDMSPC_LOG_LEVEL` env |
 | `ndmspc_vite_api_servers` | `Prod|<external_url>/api,Devel|http://localhost:8080/api` | `VITE_NDMSPC_API_SERVERS` env; `Prod` tracks `ndmspc_external_url` with the `/api` path |
+| `ndmspc_vite_env` | `{}` | `VITE_*` settings this deployment gives the page **at runtime**, as name → value (e.g. `VITE_NDMSPC_SERVICES: "rooms,room,tools"`). Rendered into the entry Service and every room; the server hands them to the page — see "Runtime settings for the page" |
+| `ndmspc_oidc_issuer` | empty | OIDC issuer the **server** verifies bearer tokens against (`NDMSPC_OIDC_ISSUER`), on the entry and in every room. Empty disables authentication — see "Sign-in (OIDC)" |
+| `ndmspc_oidc_audience` | `ndmspc` | Required `aud` claim (`NDMSPC_OIDC_AUDIENCE`). It must be the value the provider really puts in `aud`: CERN SSO stamps the Client ID of the client that obtained the token, a provider whose mapper you configure yourself uses the mapper's value |
+| `ndmspc_oidc_ca_file` / `ndmspc_oidc_ca_path` | empty | CA bundle / hashed-CA directory when the issuer's certificate is not in the system trust store |
+| `ndmspc_oidc_allow_insecure_http` | `false` | Allow an `http://` issuer — local development only |
 | `ndmspc_domain` | `ndmspc.127.0.0.1.sslip.io` (kind/minikube), **required** on real clusters | Public domain (DomainMapping). On a real cluster (cern) you MUST pass it: `-e ndmspc_domain=...` |
 | `ndmspc_external_url` | computed | External URL printed after deploy/verify — adds the kind host port for kind/minikube, `https://` domain for cern |
 | `ndmspc_external_port` | `8009` | Host port appended to the URL on kind/minikube (host 8009 → node 31080) |
@@ -310,10 +330,12 @@ curl -s "$URL/api/slurm/nodes?$PARAM"                # sinfo --json    -> nodes/
 | `ndmspc_container_concurrency` | `100` | `containerConcurrency` — hard in-flight ceiling per entry pod |
 | `ndmspc_web_container_concurrency` | `100` | Value used for `ndmspc_container_concurrency` |
 | `ndmspc_room_max_connections` | `100` | Concurrency ceiling written into the room skeleton (`containerConcurrency` + autoscaler `target`): one room is one pod, so it must hold all of the room's members |
+| `ndmspc_room_profiles` | `small` (250m·256Mi → 1·1Gi), `medium` (500m·512Mi → 2·2Gi), `large` (1·1Gi → 4·4Gi) | The **pod profiles** a room can be created with, written into the room skeleton as its `profiles` (`cpu_request`/`cpu_limit`/`memory_request`/`memory_limit` each). The router welds the chosen profile's resources onto the room's container, so requests are what the scheduler reserves per room (`room/open` reports `no_capacity` with its message when a room cannot be placed) and `room/list` reports both, which is what the rooms table shows. Names are free; a deployment with no profiles gets rooms with no resources of their own |
+| `ndmspc_room_profile_default` | `small` | Which profile a room gets when `room/open` names none. Must name one of `ndmspc_room_profiles` — a skeleton that offers profiles without a default is refused (the router says so) |
 | `ndmspc_room_router_enabled` | `false` | Room router mode: the entry Service is the router; it creates per-room Services + HTTPRoutes |
 | `ndmspc_room_router_name` | `ndmspc-router` | Router (entry) Service name; becomes the `DomainMapping` target. Must NOT start with `ndmspc_room_prefix` — a router inside the room namespace is a name a room can ask for |
 | `ndmspc_room_router_args` | unset (image CMD) | Optional command/args override for the router container. Rooms are enabled by `NDMSPC_ROOMS=true` (set by the role), not by a macro list here; if you do override, set BOTH or the container dies (`exec -m failed` — the image entrypoint is tini, which execs the first arg) |
-| `ndmspc_room_router_service_account` | `ndmspc-router` | ServiceAccount/Role/RoleBinding the router pod runs as |
+| `ndmspc_room_router_service_account` | `ndmspc-router` | ServiceAccount/Role/RoleBinding the router pod runs as, and the ClusterRole/ClusterRoleBinding it reads the cluster's capacity with |
 | `ndmspc_room_router_min_scale` / `_max_scale` | `1` / `1` | Router Service autoscaling (single always-on entry) |
 | `ndmspc_room_skeleton_name` | `ndmspc-room-skeleton` | ConfigMap holding the room skeleton (`room-skeleton.json`: the room Service spec, route parentRef and hostname) |
 | `ndmspc_room_prefix` | `ndmspc-room-` | Room resource name prefix |
@@ -355,6 +377,77 @@ ndmspc_room_router_enabled: true
 # ndmspc_room_idle_ttl: 1h         # idle rooms are deleted
 # ndmspc_room_router_ws: false     # no websocket on the entry service (HTTP-only clients)
 ```
+
+### Runtime settings for the page
+
+A page is built with its `VITE_*` values **inlined**, so an environment variable alone cannot
+change them — which is why a deployment could not configure the app before. The ndmspc server
+closes that gap: it collects the `VITE_*` variables its own process was started with and writes
+them into the page it serves as `window.__NDMSPC_ENV__`, and the app prefers those over the ones
+built in. `ndmspc_vite_env` is what puts them on the containers:
+
+```yaml
+ndmspc_vite_env:
+  VITE_NDMSPC_SERVICES: "rooms,room,tools"       # which views the app offers
+  VITE_NDMSPC_ROOM_URL: "{{ ndmspc_external_url }}"
+  VITE_NDMSPC_ROOM_ADMINS: "you@example.com"
+```
+
+They are rendered into the entry Service **and** into every room (both serve the page), so a room
+gets the same settings as the entry. Changing them needs only another apply — no page rebuild.
+
+**Only public values belong here.** A `VITE_*` value is visible to anyone who can load the page
+(the server sends it, and the build would have inlined it anyway), so never put a secret in one.
+The server emits *only* `VITE_*` names: the rest of its environment (`NDMSPC_SLURM_*`,
+`NDMSPC_ROOM_*`, …) never reaches the page. The page that carries them is served `no-store`, so a
+cached copy cannot outlive a rollout.
+
+This needs a server that injects them (an ndmspc image carrying the feature). With an older image
+the variables are simply ignored and the build-time values stay in effect.
+
+### Sign-in (OIDC): the page and the server
+
+Two independent halves have to agree, or the page signs users in and the server rejects what they
+send:
+
+1. **The page's provider** — what the app signs in with. That is a `VITE_*` setting like any
+   other, so it goes in `ndmspc_vite_env`:
+   ```yaml
+   ndmspc_vite_env:
+     VITE_CERN_OIDC_ISSUER: "https://auth.cern.ch/auth/realms/cern"
+     VITE_CERN_OIDC_CLIENT: "ndmspc-dev-direct-kind"
+   ```
+2. **The server's verification** — `ndmspc_oidc_issuer` (+ audience), rendered into the entry
+   Service and into every room, so both check the same tokens. The audience is the **client id**
+   from above: CERN SSO puts the Client ID of the client that obtained the token in `aud` and the
+   server validates `aud` (never `azp`), so the two halves are set to the same value:
+   ```yaml
+   ndmspc_oidc_issuer: "https://auth.cern.ch/auth/realms/cern"
+   ndmspc_oidc_audience: "ndmspc-dev-direct-kind"
+   ```
+
+At the provider, the client has to be set up for this deployment:
+
+- a **public** client (client authentication off) with Standard flow + PKCE;
+- the deployment's **redirect URI and web origin** registered (`<ndmspc_external_url>/`);
+- **no audience mapper** — CERN stamps the client id in `aud` itself, which is exactly what CERN
+  recommends an API validate ("validate the audience of bearer tokens: it must match your Client
+  ID"). A provider that lets you choose the value instead (the bundled Keycloak realm, via
+  `keycloak_dev_init_token_audience`) needs a mapper, and then `ndmspc_oidc_audience` is that
+  value rather than the client id;
+- the **token endpoint must allow the browser origin** (CORS) for the code exchange; if it does
+  not, point `VITE_CERN_OIDC_TOKEN_ENDPOINT` at a backend proxy that holds the secret.
+
+The page itself stays anonymous — only `/api` and the websocket are gated — so the app loads,
+signs in, and then sends the token. Two consequences worth knowing:
+
+- **Scripts need a token too.** With OIDC on, `verify.yml` (and the curl examples) can no longer
+  reach `/api/room/*` or the room Slurm API anonymously; they would need a bearer token from the
+  same issuer. `verify.yml` takes one as `-e ndmspc_verify_bearer_token=<token>` (or
+  `-e ndmspc_verify_bearer_token_file=<path>`); given neither it says so and skips the room
+  checks instead of failing on the entry's refusal.
+- The room's own access token still applies on top: the page link's `?token=` and the OIDC
+  bearer are separate gates.
 
 ### Kind example (end to end)
 

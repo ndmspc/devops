@@ -1,5 +1,5 @@
 resources:
-{% if with_ingress|bool == true %}
+{% if with_nginx_ingress | bool %}
   - https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml
 {% endif %}
 {% if with_metrics|bool == true %}

@@ -55,3 +55,36 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ ndmspc_room_router_service_account }}
+---
+# What the cluster has to give, and what already holds it. room/capacity reports the nodes'
+# allocatable minus the requests of every pod on the cluster - the scheduler's own arithmetic, and the
+# number that decides whether another room can start. Read-only, and the only thing this router may
+# read outside its own namespace; the ServiceAccount's name is already unique per cluster (it is the
+# router's), which is what a cluster-scoped name needs to be.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ ndmspc_room_router_service_account }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+  # Every namespace's pods: a room lands wherever the scheduler finds room, and everything else on the
+  # cluster competes for the same nodes, so counting only this namespace's pods would overstate what
+  # is left.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ ndmspc_room_router_service_account }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ ndmspc_room_router_service_account }}
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ ndmspc_room_router_service_account }}

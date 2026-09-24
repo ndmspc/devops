@@ -52,11 +52,16 @@ variables, tags and usage — e.g. [`roles/ndmspc/README.md`](roles/ndmspc/READM
 
 | `with_cluster` | ingress | https | external URL |
 | --- | --- | --- | --- |
-| `kind` / `minikube` | kourier by default; **istio** whenever `with_ndmspc=true` | no | `http://<domain>:8009` (host port → ingress nodePort) |
+| `kind` / `minikube` | **istio** (Gateway API, the default); `-e with_ingress=nginx` switches to kourier + nginx | no | `http://<domain>:8009` (host port → ingress nodePort) |
 | `cern` (real cluster) | istio/gateway-api | yes | `https://<ndmspc_domain>` on the LoadBalancer |
 
-`with_ndmspc=true` forces the istio ingress because the room router writes
-Gateway API `HTTPRoute`s. Pass `-e container_tool=podman` when that is your
+`with_ingress` selects the ingress stack: `istio` (the default, Gateway API) or
+`nginx`; `knative_ingress` follows it (`istio` → gateway-api, `nginx` →
+kourier). `with_ndmspc=true`, `with_keycloak=true` and `with_cluster=cern`
+require the istio ingress (the room router writes Gateway API `HTTPRoute`s;
+keycloak is exposed through the knative-gateway; cern terminates https on the
+gateway), and the playbook fails early when `with_ingress=nginx` is combined
+with any of them. Pass `-e container_tool=podman` when that is your
 runtime.
 
 ## Configuration file
@@ -98,9 +103,12 @@ ansible-playbook playbooks/local.yml --tags install \
 # -> ndmspc is available at http://ndmspc.127.0.0.1.sslip.io:8009
 ```
 
-`with_ndmspc` is optional; without it the cluster comes up with Knative (and
-kourier) only. Keycloak can be added with `-e with_keycloak=true`, and the
-ndmspc server can also be deployed in room mode with
+`with_ndmspc` is optional; without it the cluster comes up with Knative Serving
+(and the istio Gateway API ingress) only. Keycloak can be added with
+`-e with_keycloak=true` (add
+`-e keycloak_dev_init=true` to also create its dev realm/client/user — see
+[Initialize the keycloak for local development](#initialize-the-keycloak-for-local-development)),
+and the ndmspc server can also be deployed in room mode with
 `-e ndmspc_room_router_enabled=true` (see below).
 
 To deploy an image built from a local ndmspc checkout, push it to the kind
@@ -206,8 +214,75 @@ from where you run it; point it at one with `-e ndmspc_domain=<hostname>
 -e ndmspc_external_port=<port>`. Each run opens its own room, so it never collides with
 a room you have open.
 
+Check 4 goes through the entry's `/api`, which a deployment with OIDC authenticates, so
+there it needs a bearer token from that issuer as well: pass
+`-e ndmspc_verify_bearer_token=<token>` or `-e ndmspc_verify_bearer_token_file=<path>`
+(CERN: `auth-get-user-token -c public-client -o token.txt`). Without either it says so
+and skips the room checks - the Slurm checks 1-3 do not need it, they use kubectl.
+
 ## Initialize the keycloak for local development
+
+Installing with `-e with_keycloak=true -e keycloak_dev_init=true` configures
+keycloak as part of the install (the `keycloak` role runs the dev-init tasks):
+
+```
+ansible-playbook playbooks/local.yml --tags install \
+    -e with_cluster=kind -e container_tool=podman \
+    -e with_knative=true -e with_ndmspc=true \
+    -e with_keycloak=true -e keycloak_dev_init=true
+```
+
+keycloak is always exposed through the istio (Gateway API) knative-gateway: the
+role creates an HTTPRoute and keycloak is at
+`http://keycloak.127.0.0.1.sslip.io:8009` (kind host port 8009 → the ingress
+gateway nodePort). There is no nginx fallback — the install needs the istio
+gateway (`with_knative=true` with the default `with_ingress=istio`), and the
+playbook fails early when keycloak is enabled without it.
+
+For a keycloak that is already running, the standalone playbook configures it
+the same way (it runs the same tasks):
 
 ```
 ansible-playbook playbooks/keycloak-dev-init.yml
 ```
+
+Both create the `ndmspc-dev` realm, the `ndmspc-dev-client` public client with
+the `ndmspc` audience mapper the NDMSPC server expects, and an `ndmspc` test
+user. The settings are the `keycloak_dev_init_*` defaults in
+`roles/keycloak/defaults/main.yml` and are overridable with `-e`, e.g.
+`-e keycloak_dev_init_url=http://keycloak.example:8009`.
+
+### Identity providers (brokered sign-in)
+
+`keycloak_dev_init_idps` in the same defaults file lists the providers the dev
+realm can broker: CERN (generic OIDC, with its endpoints configured), Google and
+GitHub (Keycloak's built-in social providers, which only need a client
+id/secret). Each entry is off until enabled and needs credentials, which are read
+in order from an inline `client_id` / `client_secret` on the entry, a KEY=VALUE
+file given as `-e keycloak_dev_init_idps_env_file=<file>`, or the environment
+variable named by `client_id_env` / `client_secret_env` — so no secret lives in
+the repo. `roles/keycloak/files/idp.env.example` lists every variable; copy it
+outside the repository and fill in what you use. A provider whose two variables
+are empty (or missing) is left disabled, so leaving the rest blank is fine.
+
+Register a client at the provider whose redirect URI is
+`http://keycloak.127.0.0.1.sslip.io:8009/realms/ndmspc-dev/broker/<alias>/endpoint`,
+then enable the provider by alias for one run:
+
+```
+# credentials from the environment
+export CERN_OIDC_CLIENT_ID=... CERN_OIDC_CLIENT_SECRET=...
+ansible-playbook playbooks/keycloak-dev-init.yml \
+    -e keycloak_dev_init_idps_enabled=cern
+
+# ...or from a KEY=VALUE file (values may be quoted; '~' is expanded)
+ansible-playbook playbooks/keycloak-dev-init.yml \
+    -e keycloak_dev_init_idps_enabled=cern \
+    -e keycloak_dev_init_idps_env_file=~/.ndmspc/cern-idp.env
+```
+
+Several can be listed at once (`-e keycloak_dev_init_idps_enabled=cern,google`).
+A provider that is enabled without credentials is reported with what to set
+instead of failing the run. The UI then offers one sign-in button per provider —
+list the aliases in `VITE_KEYCLOAK_IDPS`, e.g.
+`"cern|CERN via NDMSPC,google|Google,github|GitHub"`.

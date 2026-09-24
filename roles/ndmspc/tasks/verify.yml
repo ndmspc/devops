@@ -41,13 +41,16 @@
       when: ndmspc_verify_result.rc != 0
 
     - name: "Check ndmspc room router resources"
-      # ServiceAccount + Role + RoleBinding + skeleton ConfigMap the router needs.
+      # ServiceAccount + Role + RoleBinding + skeleton ConfigMap the router needs, and the ClusterRole
+      # it reads the cluster's capacity with (room/capacity).
       ansible.builtin.shell: |
         set -u
         missing=""
         {{ kubectl_binary }} get serviceaccount {{ ndmspc_room_router_service_account }} -n default >/dev/null 2>&1 || missing="$missing serviceaccount"
         {{ kubectl_binary }} get role {{ ndmspc_room_router_service_account }} -n default >/dev/null 2>&1 || missing="$missing role"
         {{ kubectl_binary }} get rolebinding {{ ndmspc_room_router_service_account }} -n default >/dev/null 2>&1 || missing="$missing rolebinding"
+        {{ kubectl_binary }} get clusterrole {{ ndmspc_room_router_service_account }} >/dev/null 2>&1 || missing="$missing clusterrole"
+        {{ kubectl_binary }} get clusterrolebinding {{ ndmspc_room_router_service_account }} >/dev/null 2>&1 || missing="$missing clusterrolebinding"
         {{ kubectl_binary }} get configmap {{ ndmspc_room_skeleton_name }} -n default >/dev/null 2>&1 || missing="$missing configmap"
         if [ -n "$missing" ]; then
           echo "missing:$missing" >&2
@@ -64,7 +67,8 @@
         msg: >
           Room router resources missing ({{ ndmspc_room_router_verify_result.stdout }}
           {{ ndmspc_room_router_verify_result.stderr }}). Inspect with
-          'kubectl get sa,role,rolebinding,configmap -n default'.
+          'kubectl get sa,role,rolebinding -n default' and
+          'kubectl get clusterrole,clusterrolebinding'.
       when:
         - ndmspc_room_router_enabled | bool
         - ndmspc_room_router_verify_result.rc != 0

@@ -46,6 +46,32 @@ spec:
           env:
             - name: NDMSPC_LOG_LEVEL
               value: {{ ndmspc_log_level }}
+{% for ndmspc_vite_key, ndmspc_vite_value in (ndmspc_vite_env | default({})).items() %}
+            # The page's settings, handed to it at runtime (see ndmspc_vite_env in the role
+            # defaults): the server writes them into the page it serves.
+            - name: {{ ndmspc_vite_key }}
+              value: {{ ndmspc_vite_value | to_json }}
+{% endfor %}
+{% if ndmspc_oidc_issuer | default('') | length > 0 %}
+            # Bearer-token authentication (see ndmspc_oidc_issuer in the role defaults): the entry
+            # requires a token on /api just as the rooms do.
+            - name: NDMSPC_OIDC_ISSUER
+              value: {{ ndmspc_oidc_issuer | to_json }}
+            - name: NDMSPC_OIDC_AUDIENCE
+              value: {{ ndmspc_oidc_audience | to_json }}
+{% if ndmspc_oidc_ca_file | default('') | length > 0 %}
+            - name: NDMSPC_OIDC_CA_FILE
+              value: {{ ndmspc_oidc_ca_file | to_json }}
+{% endif %}
+{% if ndmspc_oidc_ca_path | default('') | length > 0 %}
+            - name: NDMSPC_OIDC_CA_PATH
+              value: {{ ndmspc_oidc_ca_path | to_json }}
+{% endif %}
+{% if ndmspc_oidc_allow_insecure_http | bool %}
+            - name: NDMSPC_OIDC_ALLOW_INSECURE_HTTP
+              value: "true"
+{% endif %}
+{% endif %}
 {% if ndmspc_room_router_enabled | bool %}
             # Room router contract (see the role README): the router reads the
             # skeleton ConfigMap, stamps one room Service + HTTPRoute per room,
@@ -64,6 +90,8 @@ spec:
               value: {{ ndmspc_room_skeleton_name }}
             - name: NDMSPC_ROOM_IDLE_TTL
               value: "{{ ndmspc_room_idle_ttl }}"
+            - name: NDMSPC_ROOM_ADMINS
+              value: "{{ ndmspc_room_admins }}"
             - name: NDMSPC_ROOM_URL_BASE
               value: "{{ ndmspc_external_url }}"
             - name: NDMSPC_WS
