@@ -11,7 +11,6 @@
     file: install.yml
   tags:
     - install
-    - init
 
 - name: "Apply ndmspc manifest (lightweight --tags apply path)"
   # Used to change the image / domain / autoscaling without a reinstall: only
@@ -53,5 +52,4 @@
   tags:
     - restore
     - install
-    - init
     - apply

@@ -120,11 +120,13 @@
       kubernetes.core.k8s:
         state: present
         src: "{{ kind_config_map_registry_path }}"
+        kubeconfig: "{{ kubeconfig }}"
 
     - name: "Create configMap {{ registry_ca_cert_name ~ ' in namespace ' ~ registry_ca_cert_namespace ~ ' from file ' ~ registry_cert_dir ~ '/domain.crt' }}"
       when: registry_ssl | bool
       kubernetes.core.k8s:
         state: present
+        kubeconfig: "{{ kubeconfig }}"
         definition:
           apiVersion: v1
           kind: ConfigMap

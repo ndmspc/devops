@@ -6,7 +6,8 @@
 # certificate before the DNS entry exists:
 #   - istio_gateway_https=false (default): HTTP-only listener on :80.
 #   - istio_gateway_https=true: adds :443 HTTPS listener terminating TLS with
-#     the referenced certificate (cert-manager).
+#     the referenced certificate (cert-manager), and makes :80 a redirect-only
+#     listener that sends every request to https (301).
 ---
 # Cluster-local gateway: ClusterIP Service fronting istio-ingressgateway:8081.
 # Used by Knative to hop external -> local -> revision. No external LB needed.
@@ -74,7 +75,14 @@ spec:
       protocol: HTTP
       allowedRoutes:
         namespaces:
-          from: All
+          # With https on, :80 is redirect-only: it accepts routes from its own
+          # namespace (istio-system) so the app HTTPRoutes (created in their own
+          # namespaces) attach to the :443 listener only, leaving :80 to the
+          # redirect route below (and to the cert-manager http-01 challenge
+          # route, also rendered in istio-system). Without that scoping a
+          # redirect route for the same hostname+path would collide with the app
+          # routes and could not take effect.
+          from: {{ 'Same' if istio_gateway_https | bool else 'All' }}
 {% if istio_gateway_https | bool %}
     - name: https
       port: 443
@@ -88,4 +96,29 @@ spec:
       allowedRoutes:
         namespaces:
           from: All
+{% endif %}
+{% if istio_gateway_https | bool %}
+---
+# HTTP -> HTTPS redirect for the external gateway. Hostname-less so it covers
+# every host that reaches :80 (the ndmspc DomainMapping, ...); it is the only
+# route on the :80 listener because that listener accepts routes from
+# istio-system only (see allowedRoutes above), so nothing competes with it.
+# The cert-manager http-01 challenge route (istio-system, path
+# /.well-known/acme-challenge/...) is more specific and still wins, so
+# certificate issuance over :80 keeps working.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: knative-gateway-http-redirect
+  namespace: {{ istio_install_namespace }}
+spec:
+  parentRefs:
+    - name: knative-gateway
+      sectionName: http
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
 {% endif %}

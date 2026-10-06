@@ -6,6 +6,13 @@
     ndmspc_env_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ndmspc/env"
     ndmspc_bin_dir: "{{ ndmspc_env_dir }}/bin"
     registry_cert_dir: "{{ ndmspc_env_dir }}/certs"
+    # kubeconfig used by every role and every cluster CLI (kubectl, helm,
+    # istioctl, flux, kubeseal). Defined here as a play var so it beats the
+    # per-role defaults, and exported as KUBECONFIG below for the tools that
+    # only read the environment; the configs/*.yaml profiles override it per
+    # cluster (configs/kind.yaml -> ~/.kube/config_kind, configs/cern.yaml ->
+    # ~/.kube/config_cern), so kind and cern never share one file.
+    kubeconfig: "{{ lookup('ansible.builtin.env', 'HOME') }}/.kube/config"
     # Configuration snapshot (config role): only your -e overrides are written
     # to configs/history/config-<date>-<time>.yaml (under the directory the run
     # was launched from) at the start of the run; the reminder prints at the end
@@ -63,7 +70,9 @@
     # cert-manager annotation. The knative role applies the gateway HTTP-only
     # first and enables istio_gateway_https only after DNS for
     # istio_gateway_hostname has been confirmed, so cert-manager never requests
-    # a certificate before the DNS entry exists.
+    # a certificate before the DNS entry exists. When true the :80 listener
+    # becomes redirect-only (knative-gateway-http-redirect HTTPRoute: 301 to
+    # https), so plain http requests are sent to https automatically.
     istio_gateway_https: "{{ with_https | bool }}"
     # Domain served by the external gateway (DNS must point at the LoadBalancer).
     istio_gateway_hostname: "{% if ndmspc_domain is defined and ndmspc_domain | length > 0 %}{{ ndmspc_domain }}{% else %}ndmspc.127.0.0.1.sslip.io{% endif %}"
@@ -76,7 +85,22 @@
     # termination on the external gateway; issuer created by the certmanager role.
     istio_gateway_cert_name: "ndmspc-certificate"
     istio_gateway_cert_namespace: "istio-system"
-    istio_gateway_cert_issuer: "letsencrypt-staging"
+    # The gateway certificate is the INIT pass's job:
+    #   --tags init    -> letsencrypt-staging: a full init bring-up ends on a Ready
+    #     staging certificate (DNS and the inbound http-01 path proven without using
+    #     the production rate limits)
+    #   -e prod=true   -> letsencrypt (production), on init, or on a later --tags
+    #     apply to switch an already-running deployment
+    #   anything else  -> "" = do not choose an issuer (keep the one already on the
+    #     cluster, so a plain install/apply never downgrades a certificate)
+    # Pass -e istio_gateway_cert_issuer=<name> to force an issuer on any run.
+    prod: false
+    istio_gateway_cert_issuer: "{{ 'letsencrypt' if (prod | default(false) | bool) else ('letsencrypt-staging' if 'init' in (ansible_run_tags | default([])) else '') }}"
+    # Whether this run manages the certificate: chooses the issuer above, re-issues
+    # when it changed, and waits until it is Ready. The init pass does (and an apply,
+    # so -e prod=true can switch it, and a full run); a plain --tags install does not
+    # - it only (re)applies the gateway with the issuer already on the cluster.
+    istio_gateway_cert_manage: "{{ ('init' in (ansible_run_tags | default([]))) or ('apply' in (ansible_run_tags | default([]))) or ('all' in (ansible_run_tags | default([]))) or (prod | default(false) | bool) }}"
     # DNS confirmation on a real cluster (knative role): after the operator
     # updates the LANDB alias/set, DNS is polled (istio_gateway_dns_wait_*)
     # until istio_gateway_hostname resolves to the gateway IP. The playbook
@@ -84,7 +108,7 @@
     # Ctrl-C then A aborts; the pause module ignores ENTER while a timeout is
     # set; auto-continues after istio_gateway_confirm_minutes) and repeats up
     # to istio_gateway_dns_max_rounds before giving up cleanly.
-    istio_gateway_confirm_minutes: 15
+    istio_gateway_confirm_minutes: 30
     istio_gateway_dns_wait_retries: 60
     istio_gateway_dns_wait_delay: 10
     istio_gateway_dns_max_rounds: 3
@@ -93,6 +117,9 @@
     # User has to do 'export SSL_CERT_DIR=$HOME/.ndmspc/env/certs' when running in rootless mode
     SSL_CERT_DIR: "{{ registry_cert_dir }}"
     PATH: "{{ ndmspc_bin_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
+    # Pin the cluster every command talks to: tools that ignore the kubeconfig
+    # task argument (helm, istioctl, flux, kubeseal, raw kubectl) read this.
+    KUBECONFIG: "{{ kubeconfig }}"
 
   tasks:
     - name: "Running local"

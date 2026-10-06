@@ -21,6 +21,17 @@
     - install
     - init
 
+- name: "Apply knative scaling-to-zero settings (lightweight --tags apply path)"
+  # So a change to the stable window or the scale-to-zero grace period lands on an apply, without a
+  # reinstall. Guarded on ansible_run_tags so a full run does not execute the file twice (install.yml
+  # includes it too).
+  ansible.builtin.include_tasks:
+    file: autoscaler.yml
+  when:
+    - ansible_run_tags is defined and "apply" in ansible_run_tags
+  tags:
+    - apply
+
 - name: "Apply knative local registry tag-resolution patch (lightweight --tags apply path)"
   # Used to (re)apply the config-deployment patch without a full reinstall, e.g.
   # when switching an image to a node-local registry. Guarded on ansible_run_tags

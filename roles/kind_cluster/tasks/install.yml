@@ -12,6 +12,7 @@
     - name: "Create secret 'kubeconfig'"
       kubernetes.core.k8s:
         state: present
+        kubeconfig: "{{ kubeconfig }}"
         definition:
           apiVersion: v1
           kind: Secret
@@ -19,7 +20,7 @@
             name: "kubeconfig"
             namespace: "default"
           data:
-            kubeconfig: "{{ lookup('file', ansible_facts['env']['HOME'] + '/.kube/config') | b64encode }}"
+            kubeconfig: "{{ lookup('file', kubeconfig) | b64encode }}"
       tags:
         - install
 

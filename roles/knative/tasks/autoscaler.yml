@@ -1,0 +1,28 @@
+---
+# Scaling to zero, in configmap/config-autoscaler.
+#
+# How long a pod stays after the last thing that used it: the autoscaler decides to scale a service
+# in on the stable window, then keeps its last pod for the grace period (and at least as long as the
+# retention period). Written out as Knative's own defaults, so a deployment can see and change them
+# without reading the upstream docs - this is what a room's idle TTL is counted from (see
+# ndmspc_room_idle_ttl in the ndmspc role).
+#
+# Included from install.yml (a full run) and from main.yml on the lightweight --tags apply path, so
+# changing one of these does not need a reinstall. Both are dynamic includes, which is why the tags
+# are here, on the task itself: an included task is selected by the run tags on its own account.
+- name: "Patch configmap/config-autoscaler scaling to zero"
+  ansible.builtin.command: >
+    {{ kubectl_binary }}
+    patch configmap/config-autoscaler
+    --namespace knative-serving
+    --type merge
+    --patch '{"data":{
+      "stable-window":"{{ knative_stable_window }}",
+      "scale-to-zero-grace-period":"{{ knative_scale_to_zero_grace_period }}",
+      "scale-to-zero-pod-retention-period":"{{ knative_scale_to_zero_pod_retention_period }}"
+    }}'
+  changed_when: true
+  tags:
+    - install
+    - init
+    - apply

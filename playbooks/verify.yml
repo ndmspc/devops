@@ -53,6 +53,10 @@
     # sslip.io default; the port only applies to clusters reached through a node port.
     with_cluster: ""
     with_https: false
+    # Every check in this playbook is Slurm-based, so without Slurm there is nothing to
+    # verify: false skips the checks with a message instead of failing on a missing Slurm
+    # namespace/pods. Pass -e with_slurm=true (or the cluster profile) to verify Slurm.
+    with_slurm: false
     ndmspc_external_port: "8009"
     ndmspc_verify_domain: >-
       {{ ndmspc_domain if (ndmspc_domain | default('')) | trim | length > 0
@@ -61,8 +65,152 @@
       {{ 'https' if (with_https | default(false)) | bool else 'http' }}://{{ ndmspc_verify_domain }}{{
          ':' ~ ndmspc_external_port if (with_cluster | default('')) in ['kind', 'minikube'] else '' }}
 
+  environment:
+    # Every kubectl/API call goes to the kubeconfig variable (see local.yml and
+    # the configs/*.yaml profiles); an extra var (-e kubeconfig=... or
+    # -e @configs/kind.yaml) overrides the default below.
+    KUBECONFIG: "{{ kubeconfig }}"
+
   tasks:
-    - name: "Verify the stack"
+    # ------------------------------------------------------------------- room setup
+    # Both the room lifecycle below and the optional Slurm checks need the entry URL, the
+    # bearer token when the entry authenticates /api, and the headers/token decision. Done
+    # once, up front, so both use the same answer.
+    - name: "Take the bearer token given for the entry's /api calls"
+      when: (ndmspc_verify_bearer_token | default('')) | trim | length > 0
+      ansible.builtin.set_fact:
+        ndmspc_verify_bearer: "{{ ndmspc_verify_bearer_token | trim }}"
+
+    - name: "Read the bearer token from the file it was given in"
+      when:
+        - (ndmspc_verify_bearer | default('')) | trim | length == 0
+        - (ndmspc_verify_bearer_token_file | default('')) | trim | length > 0
+      ansible.builtin.set_fact:
+        ndmspc_verify_bearer: "{{ lookup('ansible.builtin.file', ndmspc_verify_bearer_token_file | trim) | trim }}"
+
+    - name: "Ask the entry whether it authenticates /api"
+      # GET /api/ is the endpoint that stays anonymous - it reports the mode - so this
+      # answers with or without a token.
+      when: ndmspc_room_router_enabled | default(false) | bool
+      ansible.builtin.uri:
+        url: "{{ ndmspc_verify_entry_url }}/api/"
+        method: GET
+        return_content: true
+        validate_certs: false
+        timeout: "{{ ndmspc_verify_http_timeout }}"
+      register: ndmspc_verify_entry_info
+      failed_when: false
+      changed_when: false
+
+    - name: "Say what the room checks need (the entry authenticates /api, no token given)"
+      when:
+        - ndmspc_room_router_enabled | default(false) | bool
+        - (ndmspc_verify_entry_info.status | default(-1) | int) != -1
+        - (ndmspc_verify_entry_info.json.state.authentication.enabled | default(false)) | bool
+        - (ndmspc_verify_bearer | default('')) | trim | length == 0
+      ansible.builtin.debug:
+        msg: >-
+          {{ ndmspc_verify_entry_url }} authenticates /api (OIDC), so the room checks need a
+          bearer token from that issuer: pass -e ndmspc_verify_bearer_token=<token>, or
+          -e ndmspc_verify_bearer_token_file=<path> (CERN: auth-get-user-token -c
+          public-client -o token.txt). Skipping the room tests.
+
+    - name: "Headers for the entry's /api calls (the bearer token when there is one)"
+      ansible.builtin.set_fact:
+        ndmspc_verify_api_headers: >-
+          {{ {'Content-Type': 'application/json'}
+             | combine({'Authorization': 'Bearer ' ~ (ndmspc_verify_bearer | trim)}
+                       if (ndmspc_verify_bearer | default('')) | trim | length > 0 else {}) }}
+
+    - name: "Whether the room checks can run (router on, entry reachable, token when it needs one)"
+      ansible.builtin.set_fact:
+        ndmspc_verify_room_checks: >-
+          {{ (ndmspc_room_router_enabled | default(false) | bool)
+             and ((ndmspc_verify_entry_info.status | default(-1) | int) != -1)
+             and (not ((ndmspc_verify_entry_info.json.state.authentication.enabled | default(false)) | bool)
+                  or ((ndmspc_verify_bearer | default('')) | trim | length > 0)) }}
+
+    # ---------------------------------------------- room lifecycle (create and delete)
+    # Runs whether or not Slurm is enabled: creating and deleting a room exercises the
+    # router and the per-room Knative Service, which needs no Slurm. Its own room, so it
+    # does not depend on the optional Slurm checks below, and the delete is in 'always' so
+    # a failed create check does not leave the room behind.
+    - name: "Room lifecycle (create and delete through the router)"
+      block:
+        - name: "Pick a room id for the lifecycle check"
+          ansible.builtin.set_fact:
+            ndmspc_verify_lifecycle_room: "l{{ (lookup('ansible.builtin.pipe', 'date +%s') | int) % 100000 }}"
+
+        - name: "Create a room through the entry URL"
+          when: ndmspc_verify_room_checks | default(false) | bool
+          ansible.builtin.uri:
+            url: "{{ ndmspc_verify_entry_url }}/api/room/open"
+            method: POST
+            body: "{{ dict([[ndmspc_room_param, ndmspc_verify_lifecycle_room]]) | to_json }}"
+            headers: "{{ ndmspc_verify_api_headers }}"
+            return_content: true
+            validate_certs: false
+            timeout: "{{ ndmspc_verify_http_timeout }}"
+          register: ndmspc_verify_lifecycle_open
+          failed_when: false
+          changed_when: false
+
+        - name: "The room was created through the router"
+          when: ndmspc_verify_room_checks | default(false) | bool
+          ansible.builtin.assert:
+            that:
+              - ndmspc_verify_lifecycle_open.status | default(0) | int == 200
+              - (ndmspc_verify_lifecycle_open.content | default('')) is search('"result":"success"')
+              - (ndmspc_verify_lifecycle_open.content | default('')) is search('ndmspc-room-')
+            fail_msg: >-
+              creating room '{{ ndmspc_verify_lifecycle_room }}' failed (status
+              {{ ndmspc_verify_lifecycle_open.status | default('?') }}):
+              {{ ndmspc_verify_lifecycle_open.content | default('') | truncate(400) }}
+            success_msg: "room '{{ ndmspc_verify_lifecycle_room }}' was created through the router"
+
+        - name: "Room lifecycle check skipped"
+          when: not (ndmspc_verify_room_checks | default(false) | bool)
+          ansible.builtin.debug:
+            msg: >-
+              creating and deleting a room needs the router (ndmspc_room_router_enabled), a
+              reachable entry URL ({{ ndmspc_verify_entry_url }}) and, when the entry
+              authenticates /api, a bearer token - see the message above for what is missing.
+      always:
+        - name: "Delete the room through the entry URL"
+          when:
+            - ndmspc_verify_room_checks | default(false) | bool
+            - ndmspc_verify_lifecycle_open is defined
+          ansible.builtin.uri:
+            url: "{{ ndmspc_verify_entry_url }}/api/room/close"
+            method: DELETE
+            body: "{{ dict([[ndmspc_room_param, ndmspc_verify_lifecycle_room]]) | to_json }}"
+            headers:
+              Content-Type: application/json
+            validate_certs: false
+            timeout: "{{ ndmspc_verify_http_timeout }}"
+          register: ndmspc_verify_lifecycle_close
+          failed_when: false
+          changed_when: false
+
+        - name: "The room was deleted through the router"
+          when:
+            - ndmspc_verify_room_checks | default(false) | bool
+            - ndmspc_verify_lifecycle_close is defined
+          ansible.builtin.assert:
+            that:
+              - ndmspc_verify_lifecycle_close.status | default(0) | int in [200, 204]
+            fail_msg: >-
+              deleting room '{{ ndmspc_verify_lifecycle_room }}' failed (status
+              {{ ndmspc_verify_lifecycle_close.status | default('?') }}):
+              {{ ndmspc_verify_lifecycle_close.content | default('') | truncate(300) }}
+            success_msg: "room '{{ ndmspc_verify_lifecycle_room }}' was created and deleted through the router"
+
+    - name: "Slurm checks"
+      # The checks below are Slurm-based (pods, compute node, batch job, and the room's
+      # Slurm API), so a cluster without Slurm skips them instead of failing on a missing
+      # Slurm namespace/pods. with_slurm is a default of this playbook, so
+      # -e with_slurm=true (or the cluster profile) enables them.
+      when: with_slurm | default(false) | bool
       block:
         - name: "Remember this run's room id"
           # A room of its own per run, so the checks never collide with a room you are
@@ -90,20 +238,27 @@
           environment:
             KUBECONFIG: "{{ kubeconfig }}"
           register: ndmspc_verify_pods
+          failed_when: false
           changed_when: false
 
         - name: "The Slurm pods are ready"
           vars:
+            # Resolved defensively: `first` on an empty list (no Slurm pods at all, or a
+            # namespace that does not exist) aborts the task while its args are finalized,
+            # instead of failing below with fail_msg listing what was read.
             ndmspc_verify_controller: >-
-              {{ (ndmspc_verify_pods.stdout_lines | select('search', 'controller') | list | first).split()[0] }}
+              {{ ((ndmspc_verify_pods.stdout_lines | default([]) | select('search', 'controller') | list | first) | default('missing')).split() | first | default('missing') }}
             ndmspc_verify_worker: >-
-              {{ (ndmspc_verify_pods.stdout_lines | select('search', 'worker') | list | first).split()[0] }}
+              {{ ((ndmspc_verify_pods.stdout_lines | default([]) | select('search', 'worker') | list | first) | default('missing')).split() | first | default('missing') }}
           ansible.builtin.assert:
             that:
               - ndmspc_verify_pods.stdout_lines | select('search', 'controller') | list | length > 0
               - ndmspc_verify_pods.stdout_lines | select('search', 'worker') | list | length > 0
               - ndmspc_verify_pods.stdout_lines | reject('search', 'true') | list | length == 0
-            fail_msg: "not every Slurm pod is Ready: {{ ndmspc_verify_pods.stdout_lines }}"
+            fail_msg: >-
+              {{ ('no Slurm pods found in namespace ' ~ slurm_namespace ~ ' - is Slurm deployed there? This playbook verifies Slurm only: run it on a Slurm cluster (with_slurm=true), not one without Slurm.')
+                 if (ndmspc_verify_pods.stdout_lines | default([]) | length) == 0
+                 else ('not every Slurm pod is Ready: ' ~ (ndmspc_verify_pods.stdout_lines | join(', '))) }}
             success_msg: "control plane ({{ ndmspc_verify_controller }}) and compute ({{ ndmspc_verify_worker }}) are Ready"
 
         - name: "Show the images in use"
@@ -281,61 +436,6 @@
               could not read the job log from {{ slurm_worker_pod }}:
               {{ ndmspc_verify_log.stderr | default('') | trim }}
             success_msg: "job log on the compute node: {{ ndmspc_verify_log.stdout | default('') | trim }}"
-
-        # ------------------------------------------------------------------ room
-        - name: "Take the bearer token given for the entry's /api calls"
-          when: (ndmspc_verify_bearer_token | default('')) | trim | length > 0
-          ansible.builtin.set_fact:
-            ndmspc_verify_bearer: "{{ ndmspc_verify_bearer_token | trim }}"
-
-        - name: "Read the bearer token from the file it was given in"
-          when:
-            - (ndmspc_verify_bearer | default('')) | trim | length == 0
-            - (ndmspc_verify_bearer_token_file | default('')) | trim | length > 0
-          ansible.builtin.set_fact:
-            ndmspc_verify_bearer: "{{ lookup('ansible.builtin.file', ndmspc_verify_bearer_token_file | trim) | trim }}"
-
-        - name: "Ask the entry whether it authenticates /api"
-          # GET /api/ is the endpoint that stays anonymous - it reports the mode - so this
-          # answers with or without a token.
-          when: ndmspc_room_router_enabled | default(false) | bool
-          ansible.builtin.uri:
-            url: "{{ ndmspc_verify_entry_url }}/api/"
-            method: GET
-            return_content: true
-            validate_certs: false
-            timeout: "{{ ndmspc_verify_http_timeout }}"
-          register: ndmspc_verify_entry_info
-          failed_when: false
-          changed_when: false
-
-        - name: "Say what the room checks need (the entry authenticates /api, no token given)"
-          when:
-            - ndmspc_room_router_enabled | default(false) | bool
-            - (ndmspc_verify_entry_info.status | default(-1) | int) != -1
-            - (ndmspc_verify_entry_info.json.state.authentication.enabled | default(false)) | bool
-            - (ndmspc_verify_bearer | default('')) | trim | length == 0
-          ansible.builtin.debug:
-            msg: >-
-              {{ ndmspc_verify_entry_url }} authenticates /api (OIDC), so the room checks need a
-              bearer token from that issuer: pass -e ndmspc_verify_bearer_token=<token>, or
-              -e ndmspc_verify_bearer_token_file=<path> (CERN: auth-get-user-token -c
-              public-client -o token.txt). Skipping the room test.
-
-        - name: "Headers for the entry's /api calls (the bearer token when there is one)"
-          ansible.builtin.set_fact:
-            ndmspc_verify_api_headers: >-
-              {{ {'Content-Type': 'application/json'}
-                 | combine({'Authorization': 'Bearer ' ~ (ndmspc_verify_bearer | trim)}
-                           if (ndmspc_verify_bearer | default('')) | trim | length > 0 else {}) }}
-
-        - name: "Whether the room checks can run (router on, entry reachable, token when it needs one)"
-          ansible.builtin.set_fact:
-            ndmspc_verify_room_checks: >-
-              {{ (ndmspc_room_router_enabled | default(false) | bool)
-                 and ((ndmspc_verify_entry_info.status | default(-1) | int) != -1)
-                 and (not ((ndmspc_verify_entry_info.json.state.authentication.enabled | default(false)) | bool)
-                      or ((ndmspc_verify_bearer | default('')) | trim | length > 0)) }}
 
         - name: "Open a room through the entry URL"
           when: ndmspc_verify_room_checks | default(false) | bool
@@ -554,10 +654,19 @@
           register: ndmspc_verify_room_close
           failed_when: false
 
+    - name: "Slurm is not enabled - the Slurm checks are skipped"
+      when: not (with_slurm | default(false) | bool)
+      ansible.builtin.debug:
+        msg: >-
+          with_slurm is false, so the Slurm checks (pods, compute node, batch job and the room's
+          Slurm API) are skipped - the room lifecycle (create + delete through the router) is
+          still checked. Re-run with -e with_slurm=true (and the cluster's config) to verify Slurm.
+
     # After the block, so it runs only when every check passed (a failed block skips the
     # rest of the play) and after 'always' has deleted the room - the summary can then
     # report the room as created, used and deleted rather than promising a later clean-up.
     - name: "Verification summary"
+      when: with_slurm | default(false) | bool
       # msg is a list rather than one folded string: debug prints each element on its own
       # line, so the summary reads as a report instead of one wrapped line.
       vars:

@@ -46,10 +46,11 @@ gateway. `clean` only ever removes the issuers this role created.
 | `certmanager_issuers` | `letsencrypt-staging` + `letsencrypt` | ClusterIssuers created (name → ACME server); each entry may add a `solvers` list to override the default `http01` solver |
 | `certmanager_http01_gateway_name` / `namespace` | `knative-gateway` / `istio-system` | The default `http01` solver renders as a `gatewayHTTPRoute` attaching the ACME challenge to this Gateway (set to `""` when overriding the solvers) |
 
-`letsencrypt-staging` is rate-limit safe and is what the istio gateway uses by
-default. `letsencrypt` (production) is created up-front but only used once you
-switch `istio_gateway_cert_issuer=letsencrypt` after validating alias/DNS and
-issuance on staging. Override the list entirely with
+`letsencrypt-staging` is rate-limit safe and is what a real cluster validates
+with first: `--tags init` issues the gateway certificate from it (and ends on a
+Ready staging certificate), `-e prod=true` switches it to `letsencrypt`
+(production) on init or a later apply, and a plain install never touches the
+certificate — see the knative role. Override the issuer list entirely with
 `-e '{"certmanager_issuers": [...]}'` (e.g. DNS-01 solvers).
 
 ## Tags
@@ -80,6 +81,6 @@ applies the ClusterIssuers. The same `letsencrypt-staging` / `letsencrypt`
 issuers are used everywhere, and their `http01` challenges are routed through
 the istio `knative-gateway`.
 
-To use the production issuer (once validated on staging):
-`-e istio_gateway_cert_issuer=letsencrypt`
+To use the production issuer: `-e prod=true` on init or apply (or force one with
+`-e istio_gateway_cert_issuer=letsencrypt`).
 
