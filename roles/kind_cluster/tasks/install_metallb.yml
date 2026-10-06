@@ -49,5 +49,5 @@
 
     - name: "Apply metallb config"
       ansible.builtin.command: >
-        {{ kubectl_binary }} apply -f {{ kind_metallb_config_path }}
+        {{ kubectl_binary }} apply -f {{ kind_metallb_config_path }} --kubeconfig {{ kubeconfig }}
       changed_when: true

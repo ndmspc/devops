@@ -102,7 +102,7 @@ role (custom nodesets/GPUs, `extraConfMap`, a custom accounting database, ...).
 
 ## Tags
 
-- `install` / `init` — cert-manager (when missing), operator + CRDs, optional
+- `install` — cert-manager (when missing), operator + CRDs, optional
   accounting/prometheus, then the Slurm cluster, waiting for the rollouts
 - `apply` — re-run the `helm upgrade --install` path (operator/cluster, optional
   accounting/prometheus) to converge a changed values set without a reinstall

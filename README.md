@@ -80,9 +80,8 @@ configuration (the end-of-run message prints the file's absolute path):
 ansible-playbook playbooks/local.yml --tags install -e @configs/history/config-2026-09-09-143512.yaml
 ```
 
-After the install, edit that file (e.g. bump `ndmspc_version` or switch
-`istio_gateway_cert_issuer` to `letsencrypt`) and converge the running cluster
-with `--tags apply` — no reinstall:
+After the install, edit that file (e.g. bump `ndmspc_version`) and converge the
+running cluster with `--tags apply` — no reinstall:
 
 ```
 ansible-playbook playbooks/local.yml --tags apply -e @configs/history/config-2026-09-09-143512.yaml
@@ -90,8 +89,8 @@ ansible-playbook playbooks/local.yml --tags apply -e @configs/history/config-202
 
 The exported keys are controlled by `config_export_keys` /
 `config_export_defaults` in `roles/config/defaults/main.yml` (e.g.
-`container_tool`, `ndmspc_image`, `istio_gateway_cert_issuer`; extend the list
-there to export more).
+`container_tool`, `ndmspc_image`, `ndmspc_version`; extend the list there to
+export more).
 
 ## Install a local cluster (kind + podman)
 
@@ -122,23 +121,43 @@ istio/gateway-api ingress, https on the LoadBalancer, no local nodePort/host-por
 mapping. You MUST provide the public hostname via `ndmspc_domain`.
 
 ```
-ansible-playbook playbooks/local.yml --tags install -e with_cluster=cern -e with_knative=true \
-    -e with_ndmspc=true -e ndmspc_domain=ndmspc-dev.cern.ch \
-    -e certmanager_email=you@example.com
+# init: the platform the gateway needs (istio, cert-manager, knative) + the
+# gateway + the LANDB/DNS gate; ends on a Ready letsencrypt-staging certificate
+ansible-playbook playbooks/local.yml --tags init -e with_cluster=cern -e with_knative=true \
+    -e ndmspc_domain=ndmspc-dev.cern.ch -e certmanager_email=you@example.com
+# once staging is Ready, switch the certificate to production
+ansible-playbook playbooks/local.yml --tags init -e with_cluster=cern -e with_knative=true \
+    -e ndmspc_domain=ndmspc-dev.cern.ch -e certmanager_email=you@example.com -e prod=true
+# install: the workloads (ndmspc, ...) - never touches the certificate
+ansible-playbook playbooks/local.yml --tags install -e @configs/cern.yaml
 ```
 
-The istio install waits for the LoadBalancer IP, prints it together with the
-LANDB action (alias + open ports 80/443 for let's encrypt), then waits until DNS
-for `ndmspc_domain` resolves to that IP before continuing.
+`--tags init` is the platform + gateway pass: it installs what the gateway needs
+(istio, cert-manager, knative) and owns the certificate and the LANDB gate — it
+waits for the istio LoadBalancer IP, prints it together with the LANDB action
+(alias + open ports 80/443 to the internet for let's encrypt), checks DNS for
+`ndmspc_domain` and only asks until it resolves to that IP (no prompt at all when
+it already does), then applies the gateway TLS and waits for the certificate. It
+does **not** deploy the workloads (ndmspc, keycloak, slurm,
+...) — that is `--tags install`. By default init ends on a Ready
+`letsencrypt-staging` certificate (safe, and no production rate limits);
+`-e prod=true` switches it to `letsencrypt` (production). `install` never touches
+the certificate — it only (re)applies the gateway as it is — so the certificate
+only ever changes on init (or with `-e prod=true`).
 
 Requirements: the `certmanager` role (auto-enabled for `with_cluster=cern`)
-ensures the ACME ClusterIssuers — `letsencrypt-staging` is the safe default;
-switch `istio_gateway_cert_issuer=letsencrypt` once validated. CERN already runs
-cert-manager, so there the role only creates the ClusterIssuers; on a cluster
-without it, the role installs cert-manager itself. The Let's Encrypt account
-contact is passed via `certmanager_email` above. The LANDB alias/DNS for
-`ndmspc_domain` must point at the istio ingress gateway's LoadBalancer IP, with
-ports 80/443 open for the http-01 challenge.
+ensures the ACME ClusterIssuers (the certificate itself is the init pass's job —
+see above; `-e istio_gateway_cert_issuer=<name>` forces an issuer on any run).
+CERN already runs cert-manager, so there the role only creates the ClusterIssuers;
+on a cluster without it, the role installs cert-manager itself.
+The Let's Encrypt account contact is passed via `certmanager_email` above. The
+LANDB alias/DNS for `ndmspc_domain` must point at the istio ingress gateway's
+LoadBalancer IP, with ports 80/443 open to the internet for the http-01
+challenge. Let's Encrypt validates from outside, so internal reachability means
+nothing here (a curl from inside CERN succeeds while the world is still blocked)
+— check from several external locations (e.g. `check-host.net`), not locally. At
+CERN the LANDB set/firewall change takes ~40 min to propagate, so the challenge
+can keep timing out well after the ports look configured.
 
 ## Rooms (one instance per room)
 
@@ -156,16 +175,122 @@ curl -s -X GET    -H 'Content-Type: application/json' -d '{"room":"abcd123"}' "$
 curl -s -X DELETE -H 'Content-Type: application/json' -d '{"room":"abcd123"}' "$BASE/api/room/close"   # delete
 ```
 
-Rooms idle for `ndmspc_room_idle_ttl` (default `1h`) are deleted automatically;
-rooms are created with `min-scale 0`, so an idle room keeps its Service but runs
-no pods. See [`roles/ndmspc/README.md`](roles/ndmspc/README.md) for the full API,
+Rooms nothing has wanted for `ndmspc_room_idle_ttl` (default `24h`) are deleted
+automatically — unused meaning nothing asked the router about the room and its pod
+is not running, so a room somebody is in is kept; rooms are created with
+`min-scale 0`, so an idle room keeps its Service but runs
+no pods. The clock that counts down is kept on the room's own Service, so a router
+that is rolled (an apply, a new image) resumes each room's remaining time instead
+of handing every room a fresh TTL.
+
+How long a room's pod outlives its last use is Knative's own autoscaler, and the
+`knative` role owns those settings (`knative_stable_window`,
+`knative_scale_to_zero_grace_period`, `knative_scale_to_zero_pod_retention_period`
+— Knative's defaults, so about 90s); both cluster configs show them commented. See
+[`roles/ndmspc/README.md`](roles/ndmspc/README.md) for the full API,
 the router variables and the kind walkthrough.
+
+## Timeouts (tuning)
+
+Every timer a request travels through, outermost first. The rule that matters: **the outermost
+timeout that applies to a connection wins**, so raising an inner one does nothing while an outer one
+is shorter — which is exactly how a room's WebSocket used to be cut every five minutes by Knative's
+response-start timeout (300s) while the room's own `timeoutSeconds` was already 3600s.
+
+`roles/knative/defaults/main.yml` — patched into `configmap/config-defaults` in `knative-serving`
+(by the `install` tag) and `roles/knative/README.md` has the same list.
+
+| Knob | Default | Bounds | Tune when |
+| --- | --- | --- | --- |
+| `knative_revision_timeout_seconds` | `300` | the whole request/stream a revision may take | one action or stream must outlive 5 min; rooms override it per room (below) |
+| `knative_revision_response_start_timeout_seconds` | `0` (never) | how long a response may take to *begin* — for a WebSocket this is the whole stream | **leave at 0**: Knative's `300` default cut every room's socket, and every client re-listed its pages, every 5 min |
+| `knative_revision_idle_timeout_seconds` | `0` (never) | an open connection with no traffic | leave at 0 — a WebSocket is idle by nature |
+| `knative_max_revision_timeout_seconds` | `3600` | the ceiling a workload's own `timeoutSeconds` must fit under | raise together with `ndmspc_room_timeout_seconds` |
+| `knative_stable_window` | `60s` | autoscaler window before it decides to scale a room in | rooms should linger / free the cluster sooner |
+| `knative_scale_to_zero_grace_period` | `30s` | how long the last pod is kept after that decision | as above (a room's pod is gone ~90s after its last use) |
+| `knative_scale_to_zero_pod_retention_period` | `0s` | minimum retention of the last pod | as above |
+
+For completeness, in the ingress (istio's Envoy, read from the running gateway): `stream_idle_timeout`
+and the route `timeout` are both `0s` (disabled) and `connect_timeout` is `10s` — none of these cuts a
+room's socket today.
+
+`roles/ndmspc/defaults/main.yml` — the room/entry shape. A room **pins its revision and these
+values**, so a change reaches an existing room only when it is re-created or upgraded.
+
+| Knob | Default | Bounds | Tune when |
+| --- | --- | --- | --- |
+| `ndmspc_room_timeout_seconds` | `3600` | `timeoutSeconds` on the entry Service and in every room | a session must outlive an hour (bounded by `knative_max_revision_timeout_seconds`) |
+| `ndmspc_room_idle_ttl` | `24h` | `NDMSPC_ROOM_IDLE_TTL`: when an *unused* room is swept (in use = its pod runs, a WebSocket counts) | retire idle rooms sooner (e.g. `1m` while testing) |
+| `ndmspc_room_watch_interval` | `2s` | `NDMSPC_ROOM_WATCH_INTERVAL`: how often the rooms list is pushed to a watcher | a quieter or livelier rooms view (`0` = no pushes) |
+| `ndmspc_rooms_restore_timeout` | `600` | how long a restore may take overall (each room it creates waits ~45s for its revision) | restoring many rooms in one go |
+| `ndmspc_room_max_connections` | `100` | not a timeout: concurrent requests one room pod accepts | a bigger room holds more members |
+
+The router's own knobs (`http/room/NRoomRouter.h` in ndmspc) — `NDMSPC_ROOM_READY_TIMEOUT` (45s, how
+long it waits for a room's first revision), `NDMSPC_ROOM_IDLE_TTL` and `NDMSPC_ROOM_WATCH_INTERVAL`
+above, `NDMSPC_ROOM_MAX_PREPARING` (4 rooms created at once), `NDMSPC_ROOM_WAIT` (the default for
+`room/open`'s `wait`).
+
+The room server (`ndmspc-server`, `http/README.md` in ndmspc):
+
+| Option / env | Default | Bounds |
+| --- | --- | --- |
+| `--heartbeat` | `10000` ms | how often each client is sent a heartbeat |
+| `--oidc-auth-timeout` (`NDMSPC_OIDC_AUTH_TIMEOUT_SECONDS`) | `15` s | how long a WebSocket may take to authenticate before it is closed |
+
+The browser client (`ndmspc-ui`, `src/lib/room/**`) — the innermost layer, and the one that decides
+what the user sees:
+
+| Constant | Default | Bounds |
+| --- | --- | --- |
+| `LIVENESS_MS` | `30s` | server silence after which the socket is taken for lost (server heartbeats are 10s) |
+| `CONNECTED_GRACE_MS` | `2.5s` | how long an anonymous `welcome` may take before the server is taken for auth-enabled |
+| `DEFAULT_AUTH_TIMEOUT_MS` | `10s` | the `authenticate` reply |
+| `DEFAULT_REQUEST_TIMEOUT_MS` | `5min` | an action's reply (per request, or the room's `timeoutMs` prop) |
+| reconnect delay | `1s` → `30s` | between attempts after a lost socket (doubles, resets on open) |
+| `OVERLAY_DELAY_MS` | `300ms` | before the blocking "please wait" overlay appears |
+| room-list poll (`DEFAULT_REFRESH_SECONDS`) | `5s` | fallback refresh when the router's watch socket is not carrying the list |
+| token refresh loop | every `60s`, refreshing under `60s` of validity | sign-in only; a refresh re-authenticates on the live socket and never drops it |
+| keycloak init / login / probe | `3s` / `8s` / `3s` | the sign-in phase |
+| OIDC token request | `15s` | calls to the token endpoint |
+
+Changing one:
+
+- **Knative defaults**: edit `roles/knative/defaults/main.yml` (+ the README table) and re-apply with
+  the `install` tag — a plain `--tags apply` does not re-patch `config-defaults`. Existing rooms keep
+  the values their revision was stamped with.
+- **A room's shape**: edit `roles/ndmspc/defaults/main.yml` (or pass `-e`) and `--tags apply`, then
+  re-create or upgrade the rooms — a room's revision, image and timeouts are pinned until it is rolled.
+- **Server / client**: the heartbeat is an image option (env/args); the client constants are compiled
+  into the page, so they need the page rebuilt.
+
+To see which one fired: the room's **Logs** panel in the UI lists the connection's own lines
+(`connect`, `close`, `timeout` = "nothing from the server", `retry` = reconnecting in N ms). From the
+cluster: `kubectl -n knative-serving get cm config-defaults -o yaml`,
+`kubectl -n default get ksvc <room> -o jsonpath='{.spec.template.spec.timeoutSeconds}'`, and the
+queue-proxy's own view of it:
+`kubectl -n default get pod <room-pod> -o jsonpath='{.spec.containers[?(@.name=="queue-proxy")].env}'`.
+
+## Building an image with a local page
+
+An image carries the published `ndmspc-ui` page (`ui/README.md` in the ndmspc
+repo). To serve a page built from a working tree — the way to test a UI change
+before it is released — [`scripts/local-image.sh`](scripts/local-image.sh) builds
+the library and the page, puts it on top of the base image and applies the cluster:
+
+```bash
+(cd ../ndmspc-ui && npm run build)      # the script does this
+devops/scripts/local-image.sh           # --base rebuilds the server image too
+```
+
+It tags every run uniquely (`local-<timestamp>`), because a Knative Service only
+rolls when its pod template changes: a tag that stays the same while the image
+under it does not means the running pods keep the image they were started with.
 
 ## Re-apply configuration only (`--tags apply`)
 
 After the initial install, converge the running cluster to a new configuration
 (revision/WebSocket timeouts, `ndmspc_domain`, autoscaling, `ndmspc_image`, room
-mode, gateway issuer/https) without re-downloading, removing or re-running heavy
+mode, https) without re-downloading, removing or re-running heavy
 installs (`istioctl`, knative CRDs, eventing, ...) — see the configuration file
 section above, or pass the changed variables directly:
 
@@ -181,14 +306,19 @@ What `apply` runs:
   waits Ready. In room mode (`ndmspc_room_router_enabled`) it also applies the
   router RBAC and the room skeleton.
 - `knative` — re-apply the gateway TLS/issuer (`gateway_tls.yml`): re-renders
-  the knative-gateway with the current https/issuer, recreates the gateway
-  Certificate when `istio_gateway_cert_issuer` changed, and waits for it. It also
-  (re-applies) the local-registry tag-resolution skip.
+  the knative-gateway with the current https, keeps the issuer already on the
+  cluster and waits for the Certificate (`-e prod=true` switches it to
+  `letsencrypt` and waits for that). It also (re-applies) the local-registry
+  tag-resolution skip.
 - `istio` / `certmanager` — nothing under `apply`.
 
-Tags across the roles: `install`/`init` (deploy, remove + install), `apply`
-(lightweight in-place convergence), `clean` (remove what the role created),
-`verify` (check the deployed resources exist).
+Tags across the roles: `init` (platform + ingress only: istio, cert-manager,
+knative, the knative gateway and its certificate — on a real cluster it also owns
+the LANDB/DNS gate and ends on a Ready `letsencrypt-staging` certificate,
+`-e prod=true` for production; it does **not** deploy the workloads), `install`
+(the workloads — ndmspc, keycloak, slurm, ... — and the platform, but it never
+touches the certificate), `apply` (lightweight in-place convergence), `clean`
+(remove what the role created), `verify` (check the deployed resources exist).
 
 ## Verify a deployment
 
@@ -198,7 +328,10 @@ ansible-playbook playbooks/verify.yml -e @configs/kind.yaml
 
 Runs against a cluster that is already deployed (it does not need this directory to
 have installed it) and only reads state, apart from one short batch job and one
-throwaway room, both removed at the end:
+throwaway room, both removed at the end. On any cluster it creates and deletes a room
+through the router (the room lifecycle — no Slurm needed). The Slurm-specific checks
+below need `with_slurm=true` (or a profile that sets it); without it they are skipped
+with a message:
 
 1. the Slurm pods are Ready, and it prints the images they run
 2. a compute node is up and runs a job (`srun`), and whether it carries ndmspc + ROOT

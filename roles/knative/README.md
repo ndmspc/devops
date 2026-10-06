@@ -36,15 +36,36 @@ External access through the gateway (this role owns the flow):
 1. The `knative-gateway` / `knative-local-gateway` resources are applied
    **HTTP-only first**, so cert-manager never requests a certificate before
    DNS exists.
-2. On a real cluster (`cern`) the role prints the LANDB instruction (point the
-   alias at `istio_gateway_lb_ip`, open ports 80/443) and **asks the operator
-   until DNS resolves**: press `Ctrl-C` then `C` to re-check now, `Ctrl-C`
-   then `A` to abort (the `pause` module ignores `ENTER` while a timeout is
-   set), or it auto-continues after `istio_gateway_confirm_minutes` (15). DNS
-   is polled silently up to `istio_gateway_dns_max_rounds` (3) rounds.
+2. On a real cluster (`cern`) the **`--tags init` pass** prints the LANDB
+   instruction (point the alias at `istio_gateway_lb_ip`, open ports 80/443) and
+   **asks the operator until DNS resolves**: press `Ctrl-C` then `C` to re-check
+   now, `Ctrl-C` then `A` to abort (the `pause` module ignores `ENTER` while a
+   timeout is set), or it auto-continues after `istio_gateway_confirm_minutes`
+   (30). DNS is polled silently up to `istio_gateway_dns_max_rounds` (3) rounds,
+   and it is checked once **before** anything is asked — when DNS already resolves
+   (a re-run, or an alias fixed earlier) there is no prompt at all and the pass
+   goes straight to the certificate. `--tags install` does not ask again: init is
+   what proves the cluster is ready (gateway + DNS + a Ready staging certificate).
+   The LANDB set/firewall change takes ~40 min to propagate at CERN (measured), so
+   the ACME challenge can keep timing out after the ports look configured — the
+   3 x 30 min rounds cover that window, and the check that counts is from outside
+   CERN (the LB answers locally long before the world can reach it).
 3. Once DNS is confirmed, `with_https=true` (auto for `cern`) adds the `:443`
    TLS listener and the cert-manager annotation to the gateway and waits for
-   the certificate to become ready.
+   the certificate to become ready. The `:80` listener then becomes
+   **redirect-only**: it accepts routes from `istio-system` only and carries a
+   hostname-less `knative-gateway-http-redirect` HTTPRoute (301 to `https`), so
+   every plain-HTTP request is redirected to https. Because the app HTTPRoutes
+   live in their own namespace they now attach to `:443` only; the cert-manager
+   http-01 challenge route is created in `istio-system` (the Certificate's
+   namespace) and its longer path still wins on `:80`, so issuance keeps
+   working.
+
+   Note: `:443` is scoped to `istio_gateway_hostname`, so only that host is
+   served over https. A component on a different host that was served over
+   plain http — keycloak, on its own `keycloak_hostname` — would be redirected
+   to an https host it does not serve, so `with_keycloak=true` together with
+   `with_https=true` is not supported.
 
 The external-access variables (`istio_gateway_hostname`, `istio_gateway_https`,
 `istio_external_url`, the certificate trio, and the DNS/confirm knobs) are
@@ -61,21 +82,40 @@ with_https: true   # e.g. with_cluster=cern
 ndmspc_domain: ndmspc-dev.cern.ch
 ```
 
-### Switching the issuer or TLS mode (`--tags apply`)
+### Gateway certificate (the init pass's job)
 
-The gateway TLS/issuer configuration is applied by the shared
-`gateway_tls.yml` (also included at the end of the install path). To switch
-from `letsencrypt-staging` to production `letsencrypt` — or to toggle https —
-run only that step with `--tags apply` (no downloads, no reinstall, no DNS
-ask-loop). The Certificate is recreated automatically when its issuer no
-longer matches `istio_gateway_cert_issuer`:
+The gateway certificate is owned by the **init pass**: `istio_gateway_cert_manage`
+(`playbooks/local.yml`) is true for `init` and `apply` (and for `-e prod=true`),
+and false for a plain `--tags install`.
+
+- `--tags init` requests the certificate from `letsencrypt-staging`, waits until
+  it is Ready, and (on a real cluster) is the pass that asks for the LANDB
+  alias/ports until DNS resolves. It ends on a Ready staging certificate — DNS
+  and the inbound http-01 path proven without the production rate limits.
+- `-e prod=true` switches it to `letsencrypt` (production) and waits for that —
+  on init, or on a later `--tags apply`.
+- `--tags install` never touches the certificate: it only (re)applies the gateway
+  with the issuer already on the cluster.
+
+A bare `--tags init` always selects `letsencrypt-staging`, so re-running it on a
+deployment that is already on production moves the certificate back to staging —
+use `--tags install` (or `--tags apply`) for day-2 runs.
+
+A certificate-managing pass also clears a stalled certificate: after a failed
+issuance (e.g. DNS or the challenge ports were not open yet) cert-manager keeps
+backing off (~1h, growing), so the role deletes that Certificate and re-requests
+it — a re-run then makes a fresh ACME request instead of waiting the backoff out.
+
+`-e istio_gateway_cert_issuer=<name>` forces an issuer on any run (the
+Certificate is recreated because its issuer no longer matches):
 
 ```bash
+# switch an already-running deployment to production
 ansible-playbook playbooks/local.yml --tags apply \
     -e with_cluster=cern -e with_knative=true -e with_ndmspc=true \
     -e ndmspc_domain=ndmspc-dev.cern.ch \
     -e certmanager_email=no-reply@cern.ch \
-    -e istio_gateway_cert_issuer=letsencrypt
+    -e prod=true
 ```
 
 Verify afterwards: `kubectl get certificate ndmspc-certificate -n istio-system
@@ -134,8 +174,11 @@ image (kind wires `localhost:<port>` to the registry container itself).
 | `knative_gateways_path` | `~/.ndmspc/env/<cluster>/knative-gateways.yaml` | Rendered Gateway manifest (istio ingress), applied HTTP-only then re-applied with HTTPS |
 | `knative_revision_timeout_seconds` | `300` | Default per-request/stream timeout (config-defaults) — raise for long-lived WebSockets |
 | `knative_revision_idle_timeout_seconds` | `0` | Idle timeout for open connections; `0` = never idle-timeout (keeps WebSockets open) |
-| `knative_revision_response_start_timeout_seconds` | `300` | Max time to wait for the first response bytes |
-| `knative_max_revision_timeout_seconds` | `600` | Ceiling for `revision-timeout-seconds` |
+| `knative_revision_response_start_timeout_seconds` | `0` | Max time to wait for the first response bytes; `0` = never time out. For a WebSocket this caps the whole stream, so Knative's `300` default disconnects a room every five minutes |
+| `knative_max_revision_timeout_seconds` | `3600` | Ceiling a workload's own `timeoutSeconds` must fit under — raised so a room's WebSocket can be kept open for an hour (`ndmspc_room_timeout_seconds`) |
+| `knative_stable_window` | `60s` | Window the autoscaler averages over before it decides to scale a service in (config-autoscaler) |
+| `knative_scale_to_zero_grace_period` | `30s` | How long the last pod is kept after the autoscaler decides to scale in (config-autoscaler) |
+| `knative_scale_to_zero_pod_retention_period` | `0s` | Minimum time the last pod stays after that decision; the larger of the two wins (config-autoscaler) |
 | `knative_local_registry_port` | `registry_port` or `5001` | Port of the node-local container registry |
 | `knative_local_registry_skip_tag_resolving` | auto (`true` for kind/minikube, or `with_registry`) | Whether to skip image-tag resolution for the local registry |
 | `knative_skip_tag_resolving_registries` | `localhost:<port>` on local clusters, empty otherwise | Value of `config-deployment` `registries-skipping-tag-resolving` (empty disables the patch) |
@@ -144,12 +187,15 @@ image (kind wires `localhost:<port>` to the registry container itself).
 
 ## Tags
 
-- `install` / `init` — install (download + remove + install)
+- `install` / `init` — install (download + remove + install); `init` is the pass
+  for the platform + ingress (this role, istio, cert-manager) and owns the gateway
+  certificate, ending on a Ready `letsencrypt-staging` one (`-e prod=true` for
+  `letsencrypt`); it does not deploy the workloads (`install` does)
 - `apply` — re-apply the gateway TLS/issuer only (`gateway_tls.yml`): re-renders
-  the knative-gateway with the current `istio_gateway_https` /
-  `istio_gateway_cert_issuer`, recreates the Certificate when the issuer
-  changed, and waits for it — no downloads, no reinstall, no DNS ask-loop. It
-  also re-applies the local-registry tag-resolution patch (`registry.yml`).
+  the knative-gateway with the current `istio_gateway_https` and the issuer
+  already on the cluster, switches it with `-e prod=true`, and waits for the
+  Certificate — no downloads, no reinstall, no DNS ask-loop. It also re-applies
+  the local-registry tag-resolution patch (`registry.yml`).
 - `clean` — remove (incl. the knative gateway resources when `knative_ingress:
   istio`, before any istio uninstall)
 - `verify` — check components

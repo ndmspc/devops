@@ -73,6 +73,16 @@
         - init
         - apply
 
+    - name: "Patch configmap/config-autoscaler scaling to zero"
+      # How long a pod stays after the last thing that used it: see autoscaler.yml. In a file of its
+      # own because it is also applied on the lightweight --tags apply path.
+      ansible.builtin.include_tasks:
+        file: autoscaler.yml
+      tags:
+        - install
+        - init
+        - apply
+
     - name: "Skip tag resolution for the local container registry"
       ansible.builtin.include_tasks:
         file: registry.yml
@@ -204,11 +214,15 @@
             - apply
 
         - name: "Deploy knative gateways HTTP-only first"
-          # net-gateway-api config-gateway references these Gateways. They are
-          # applied HTTP-only: the :443 TLS listener and cert-manager annotation
-          # are only added later (see "Enable HTTPS on the knative gateway")
-          # once DNS for the external hostname is confirmed, so cert-manager
-          # never requests a certificate before the DNS entry exists.
+          # net-gateway-api config-gateway references these Gateways. On a run that
+          # manages the certificate they are applied HTTP-only: the :443 TLS listener
+          # and cert-manager annotation are only added later (see "Enable HTTPS on the
+          # knative gateway") once DNS for the external hostname is confirmed, so
+          # cert-manager never requests a certificate before the DNS entry exists.
+          # A plain --tags install (istio_gateway_cert_manage=false) skips this:
+          # applying it HTTP-only would strip the :443 listener off the gateway init
+          # already set up, so install re-applies the gateway as it is below instead.
+          when: istio_gateway_cert_manage | default(true) | bool
           vars:
             istio_gateway_https: false
           block:
@@ -227,16 +241,47 @@
                 wait_timeout: 360
                 kubeconfig: "{{ kubeconfig }}"
 
-        - name: "Confirm DNS and enable HTTPS for the external gateway (cern/real cluster)"
+        - name: "Confirm DNS and enable HTTPS for the external gateway (cern/real cluster, init pass)"
           # The istio role (run before knative in local.yml) waited for the
           # ingressgateway LoadBalancer and stored istio_gateway_lb_ip. DNS for
           # the hostname must point there (and inbound 80/443 be open) before
-          # HTTPS/cert issuance below; ask the operator instead of failing.
+          # HTTPS/cert issuance, so ask the operator instead of failing.
+          # Only the --tags init pass asks: init is what proves the cluster is
+          # ready (gateway + DNS + a Ready staging certificate). A plain
+          # --tags install assumes it was done and goes straight to the
+          # production certificate.
           when:
             - with_cluster is defined and with_cluster == "cern"
             - istio_gateway_lb_ip is defined and istio_gateway_lb_ip | length > 0
+            - ansible_run_tags is defined and "init" in ansible_run_tags
           block:
+            - name: "Check DNS for {{ istio_gateway_hostname }} before asking"
+              # Do not prompt when DNS already resolves (a re-run, or an alias fixed
+              # long ago): check once first and only ask when it does not. The
+              # ask-loop below skips itself while istio_gateway_dns_resolved is set.
+              ansible.builtin.shell: |
+                set -u
+                if getent ahostsv4 {{ istio_gateway_hostname }} | awk '{print $1}' | sort -u | grep -qx '{{ istio_gateway_lb_ip }}'; then
+                  echo "DNS OK: {{ istio_gateway_hostname }} resolves to {{ istio_gateway_lb_ip }}"
+                  exit 0
+                fi
+                echo "{{ istio_gateway_hostname }} does not resolve to {{ istio_gateway_lb_ip }} yet" >&2
+                exit 1
+              register: istio_gateway_dns_precheck
+              changed_when: false
+              failed_when: false
+
+            - name: "Remember whether DNS already resolves"
+              ansible.builtin.set_fact:
+                istio_gateway_dns_resolved: "{{ (istio_gateway_dns_precheck.rc | default(1) | int) == 0 }}"
+
+            - name: "No LANDB prompt needed (DNS is already correct)"
+              when: istio_gateway_dns_resolved | default(false) | bool
+              ansible.builtin.debug:
+                msg: "DNS for {{ istio_gateway_hostname }} already resolves to {{ istio_gateway_lb_ip }}; skipping the LANDB/DNS prompt"
+
             - name: "Print LANDB instruction for {{ istio_gateway_hostname }}"
+              when: not (istio_gateway_dns_resolved | default(false) | bool)
               ansible.builtin.debug:
                 msg: >
                   istio ingress gateway LoadBalancer IP: {{ istio_gateway_lb_ip }}

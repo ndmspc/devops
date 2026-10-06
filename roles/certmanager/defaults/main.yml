@@ -22,9 +22,9 @@ certmanager_manifest_validate_certs: true
 # them; letsencrypt-staging is the default.
 certmanager_email: ""
 # ClusterIssuers created by the role. letsencrypt-staging is the rate-limit
-# safe default for the external gateway certificate; letsencrypt (production)
-# is created up-front but only used once istio_gateway_cert_issuer is switched
-# to it (after alias/DNS and issuance were validated on staging). Each entry
+# safe default for the external gateway certificate (--tags init); letsencrypt
+# (production, -e prod=true) is created up-front and used once the run selects
+# it (after alias/DNS and issuance were validated on staging). Each entry
 # can carry an optional 'solvers' list to override the default http01 solver
 # (e.g. DNS-01) — see the template.
 certmanager_issuers:

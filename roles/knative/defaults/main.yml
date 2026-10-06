@@ -20,8 +20,26 @@ knative_eventing_extension_version: v1.23.0
 # 300s can drop long-lived WebSockets); raise it for long-lived connections.
 knative_revision_timeout_seconds: "300"
 knative_revision_idle_timeout_seconds: "0"
-knative_revision_response_start_timeout_seconds: "300"
-knative_max_revision_timeout_seconds: "600"
+# How long the platform waits for a response to *begin*. Disabled (0): for a websocket this is not a
+# first-byte wait at all but a cap on the whole stream, so Knative's 300s default closed every room's
+# socket - and every client re-listed its pages - every five minutes (measured: a ws held against a
+# room with responseStartTimeout 300 dies at 301s, with 0 it runs on).
+knative_revision_response_start_timeout_seconds: "0"
+# The ceiling a workload's own `timeoutSeconds` must fit under. Raised with it so the ndmspc role can
+# keep a room's websocket open for an hour (ndmspc_room_timeout_seconds) instead of the 300s default.
+knative_max_revision_timeout_seconds: "3600"
+# Scaling to zero (configmap/config-autoscaler in knative-serving). These are Knative's own defaults,
+# written out so a deployment can see what they are and change them: the autoscaler decides to scale a
+# service in on the stable window, then keeps its last pod for scale-to-zero-grace-period, so a pod
+# with nothing using it is gone about that long after the last request (measured ~60s + ~30s on the
+# local cluster, with the container itself gone ~30s after that).
+#
+# This is what a room's idle TTL counts from: the router's clock for a room stops moving when the room
+# stops reporting a pod (see ndmspc_room_idle_ttl in the ndmspc role). A room whose WebSocket is open
+# is an in-flight request, so it is never idle while somebody is in it.
+knative_stable_window: "60s"
+knative_scale_to_zero_grace_period: "30s"
+knative_scale_to_zero_pod_retention_period: "0s"
 # Knative resolves an image tag to a digest from the controller (in the
 # knative-serving namespace). A registry that is only reachable as localhost on
 # the node (the kind/minikube local registry) is NOT reachable from there, so

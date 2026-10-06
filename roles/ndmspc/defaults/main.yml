@@ -14,6 +14,13 @@ ndmspc_room_skeleton_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-room-skelet
 # pinned to the same tag (see the slurm role's slurm_slurmd_image) - so both ndmspc
 # images move together; 'next' otherwise.
 ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:{{ ndmspc_version | default('next') }}"
+# The image tags a room may be rolled onto: rendered into the room skeleton as its `imageTags`, and
+# offered by the room view's Update dialog (room/upgrade). The deployment's own tag (ndmspc_version)
+# is always offered on top of these, so an upgrade to the current release needs no entry here. List
+# older tags to make them revert targets, e.g. ["v1.4.0", "v1.3.2"]. A room is created on the skeleton
+# image and keeps it until it is upgraded explicitly - a new release alone does not move existing
+# rooms (see ndmspc_room_auto_update).
+ndmspc_room_image_tags: ["{{ ndmspc_version | default('next') }}"]
 ndmspc_log_level: "DEBUG"
 # The pod profiles a room can be created with, written into the room skeleton as its `profiles` and
 # picked when the room is created (room/open's `profile`, the "Create room" dialog): the router welds
@@ -21,9 +28,12 @@ ndmspc_log_level: "DEBUG"
 # are just the ones this role ships - so a deployment can offer whatever sizes suit it, and one that
 # defines none gets rooms with no resources of their own (what every room had before profiles
 # existed). Requests are what the scheduler reserves per room, so they also decide whether a room can
-# be placed at all (room/open reports no_capacity with the scheduler's own message); limits are the
+# be placed at all: a room the cluster has no room for is reported as `pending` (waiting for
+# resources) with the scheduler's own message and the no_capacity code - it is kept and comes up on
+# its own once there is room for its pod, so pick a size the cluster can actually fit. limits are the
 # ceiling it may reach. A room is one pod (min-scale 0, max-scale 1), so these are per room, not per
-# user. Each value must be a valid Kubernetes quantity.
+# user. Each value must be a valid Kubernetes quantity. A size larger than the whole cluster is the
+# way to see the waiting state on purpose (see the xlarge profile in configs/kind.yaml).
 ndmspc_room_profiles:
   small:
     cpu_request: "250m"
@@ -60,6 +70,17 @@ ndmspc_vite_api_servers: "Prod|{{ ndmspc_external_url }}/api,Devel|http://localh
 # every room - without rebuilding the page. Only public values belong here: a VITE_* value is
 # visible to anyone who can load the page. See the README ("Runtime settings for the page").
 ndmspc_vite_env: {}
+# How many curves a `THnSparse` projection canvas keeps. The browser macro drops the oldest past this
+# (NDMSPC_BROWSER_MAX_CURVES), so an overlay cannot grow without bound. A projection is small next to
+# the sparse it was read from - which the macro releases after each request - so this is only a cap on
+# the picture, not the memory fix.
+ndmspc_browser_max_curves: 10
+# The room info panel's Memory line: the room's resident memory (RSS) against the pod's limit, as a
+# percentage, at which the line turns amber ("warning") and red ("critical"). These are page (VITE_*)
+# settings, injected at runtime like ndmspc_vite_env, so they change what the page shows without
+# rebuilding it. A room with no limit (no profile) has nothing to compare against and stays normal.
+ndmspc_memory_warning: "75"
+ndmspc_memory_critical: "90"
 # --- OIDC bearer authentication (the HTTP + WebSocket server) -----------------
 # When ndmspc_oidc_issuer is set, the server requires a bearer token on /api and on the
 # websocket, and verifies it against that issuer (discovery + JWKS at startup - a bad issuer
@@ -121,7 +142,9 @@ ndmspc_room_router_enabled: false
 ndmspc_room_router_name: "ndmspc-router"
 # The router runs the image's own CMD; rooms are opt-in in the server, so the
 # router container is given NDMSPC_ROOMS=true (which makes ndmspc-server register
-# the room router). No command/args override is needed — and if you
+# the room router). A router serves the room actions only and loads NO macro - the
+# image CMD's -m list is ignored, and the server's own base actions (health,
+# state) are built in rather than loaded. No command/args override is needed — and if you
 # ever add one, set BOTH: the image's ENTRYPOINT is tini, so overriding args
 # WITHOUT a command makes tini try to exec the first arg (e.g. "-m") and the
 # container dies ("exec -m failed").
@@ -141,7 +164,31 @@ ndmspc_room_skeleton_name: "ndmspc-room-skeleton"
 # Room identity + lifecycle.
 ndmspc_room_prefix: "ndmspc-room-"
 ndmspc_room_param: "room"
-ndmspc_room_idle_ttl: "1h"
+# How long a room may go unused before the router sweeps it (NDMSPC_ROOM_IDLE_TTL). Unused means
+# nobody asked the router about it *and* its pod is not running: traffic into a room goes gateway ->
+# room, so the pod is the router's only evidence that somebody is in it (anything using the room keeps
+# it up, a WebSocket included) and a room with one is never swept - every read that finds it running
+# moves its idle clock forward, so its countdown never runs out while it is in use. The sweep runs on
+# room/list, room/status and room/open, so a short value here retires rooms that many seconds after
+# their pod has gone. A room still being created, or waiting for resources, is never swept.
+#
+# A day by default: with the room's pod deciding what "in use" means, a room somebody is in is never
+# swept, so the TTL only decides how long a room nobody is using is kept around - a day keeps a room
+# that somebody merely stepped away from, and still retires what nobody comes back to. Lower it to
+# watch the sweep while testing (-e ndmspc_room_idle_ttl=1m).
+ndmspc_room_idle_ttl: "24h"
+# How often the router pushes the rooms list to a watcher (NDMSPC_ROOM_WATCH_INTERVAL). A rooms view
+# opens the router's websocket and asks for the list over it; the router then pushes the list whenever
+# it changed for that watcher, which is what lets a view stop polling. 0 turns watching off (views fall
+# back on their own interval). Keep it short: this is what a view sees between its own refreshes.
+ndmspc_room_watch_interval: "2s"
+# Roll every idle room onto the skeleton image when the router starts (NDMSPC_ROOM_AUTO_UPDATE).
+# Off by default: a new image tag (a new ndmspc_version) then leaves existing rooms where they are,
+# and a room moves only when it is upgraded explicitly - the room view's Update button, or room/upgrade
+# (which also reverts to an older tag from ndmspc_room_image_tags). Set true to restore the older
+# converge-on-restart behaviour, where the router brings every idle room along with it. A room in use
+# is left alone either way.
+ndmspc_room_auto_update: false
 # Who may see every room and act on any of them, as the router's NDMSPC_ROOM_ADMINS:
 # comma-separated emails or user names. Everyone else is shown the rooms they created, and is
 # refused someone else's with code=not_owner. Empty means nobody is an admin. The router only
@@ -176,6 +223,15 @@ ndmspc_rooms_restore_timeout: 600
 # autoscaler target: one room is one instance (max-scale 1), so its pod has to
 # hold all of the room's members.
 ndmspc_room_max_connections: "100"
+# How long the platform may keep one request open, in seconds - written into the room skeleton and the
+# entry Service as `timeoutSeconds`.
+#
+# A room's websocket is one request, and the platform cuts a request at this many seconds: Knative's
+# default is 300, so without this a session is disconnected (and its pages re-listed) every five
+# minutes. The ceiling is knative_max_revision_timeout_seconds, which the role raises to match.
+# The UI copes with the cut either way (it reconnects and keeps what is on screen), so this only
+# decides how rare it is.
+ndmspc_room_timeout_seconds: "3600"
 # Entry Service: the room router in router mode, otherwise the ngnt server.
 ndmspc_entry_service_name: "{{ ndmspc_room_router_name if ndmspc_room_router_enabled | bool else ndmspc_service_name }}"
 # Full list of deployed Services (used to wait for / verify each one).
@@ -205,6 +261,19 @@ ndmspc_container_concurrency: "{{ ndmspc_web_container_concurrency }}"
 # entrypoint wrapper — set BOTH if you override.
 # ndmspc_command: ["ndmspc-server"]
 # ndmspc_args: ["-m", "/usr/share/ndmspc/macros/tools/toolBase.C,/usr/share/ndmspc/macros/tools/toolNgnt.C"]
+# Extra macros the servers load, on top of the standard ones (toolNgnt.C, and
+# toolSlurm.C with with_slurm). Each entry is a macro as the server's -m takes
+# it, used verbatim: a path in the image, a path somewhere else, a remote URL —
+# or a bare name, which the server resolves against the entry before it (the
+# image's macro directory, since the standard tools come first):
+#
+#   -e ndmspc_tools='["toolBrowser.C"]'
+#   -e ndmspc_tools='["/opt/ndmspc/tools/toolSchema.C","https://example.org/toolX.C"]'
+#
+# The role names the whole list on the command line (the image's own CMD may name different tools), so
+# anything added here takes effect on the next apply; ndmspc_command/ndmspc_args still replace the whole
+# command and win over this.
+ndmspc_tools: []
 # --- Slurm macro (with_slurm) ----------------------------------------------
 # toolSlurm.C is NOT in the image's default macro list. This role loads it (for
 # the entry server and for every room) only when the play runs with
@@ -217,7 +286,11 @@ ndmspc_container_concurrency: "{{ ndmspc_web_container_concurrency }}"
 ndmspc_http_slurm: "{{ with_slurm | default(false) | bool }}"
 ndmspc_macros_dir: "/usr/share/ndmspc/macros/tools"
 ndmspc_html_dir: "/usr/share/ndmspc/ndmspc-ui"
-ndmspc_macros: "{{ [ndmspc_macros_dir ~ '/toolBase.C', ndmspc_macros_dir ~ '/toolNgnt.C'] + ([ndmspc_macros_dir ~ '/toolSlurm.C'] if ndmspc_http_slurm | bool else []) }}"
+# What every server loads, in order: the standard tools (the analysis tools and the ROOT file browser),
+# the Slurm macro when with_slurm is on, then the configured ones. The role names this list on the
+# command line for the entry (non-router) and for every room, so it does not depend on what the image's
+# own CMD happens to name — an explicit ndmspc_command/ndmspc_args wins.
+ndmspc_macros: "{{ [ndmspc_macros_dir ~ '/toolNgnt.C', ndmspc_macros_dir ~ '/toolBrowser.C'] + ([ndmspc_macros_dir ~ '/toolSlurm.C'] if ndmspc_http_slurm | bool else []) + ndmspc_tools }}"
 ndmspc_server_args: "ndmspc-server -m {{ ndmspc_macros | join(',') }} --html {{ ndmspc_html_dir }}"
 # The macro authenticates to slurmrestd with the X-SLURM-USER-NAME /
 # X-SLURM-USER-TOKEN headers (AuthAltTypes=auth/jwt). A token minted for the

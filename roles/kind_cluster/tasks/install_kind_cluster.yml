@@ -3,7 +3,7 @@
   tags:
     - delete
     - install
-  ansible.builtin.command: "{{ kind_binary }} delete cluster --name {{ cluster_name }}"
+  ansible.builtin.command: "{{ kind_binary }} delete cluster --name {{ cluster_name }} --kubeconfig {{ kubeconfig }}"
   environment:
     KIND_EXPERIMENTAL_PROVIDER: "{{ container_tool }}"
   changed_when: true
@@ -48,6 +48,7 @@
     --name {{ cluster_name }}
     --image kindest/node:{{ kind_kube_version }}
     --config={{ kind_config_path }}
+    --kubeconfig {{ kubeconfig }}
   environment:
     KIND_EXPERIMENTAL_PROVIDER: "{{ container_tool }}"
   changed_when: true
@@ -56,6 +57,7 @@
   tags:
     - install
   kubernetes.core.k8s_cluster_info:
+    kubeconfig: "{{ kubeconfig }}"
   register: kind_cluster_api_status
 
 - name: "Failing when cluster failed to start"

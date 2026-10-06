@@ -1,10 +1,16 @@
 ---
 # Render and apply the knative gateway (istio ingress) with the current
-# istio_gateway_https / istio_gateway_cert_issuer settings, then wait for the
-# certificate. Shared between:
+# istio_gateway_https / istio_gateway_cert_issuer settings. The CERTIFICATE is
+# the init pass's job: istio_gateway_cert_manage (local.yml) is true for init and
+# apply (and for -e prod=true), and only then does this file choose the issuer,
+# wait for the Certificate to be Ready and re-issue it when the issuer changed.
+# A plain --tags install has istio_gateway_cert_manage=false: it only (re)applies
+# the gateway with the issuer already on the cluster and leaves the certificate
+# alone. Shared between:
 #   - the install path (included from install.yml after DNS is confirmed)
 #   - the light --tags apply path (included from main.yml), used to switch the
-#     issuer (staging -> letsencrypt) or toggle https without a full reinstall.
+#     issuer (staging -> letsencrypt, with -e prod=true) or toggle https without a
+#     full reinstall.
 # The existing gateway Certificate is recreated when its issuer no longer
 # matches istio_gateway_cert_issuer, so the switch takes effect immediately
 # (cert-manager does not update the issuerRef of an existing Certificate).
@@ -14,25 +20,97 @@
     - init
     - apply
   block:
+    - name: "Probe for the cert-manager Certificate CRD"
+      # cert-manager creates the Certificate the gateway annotation references.
+      # Without its CRD nothing issues the cert and the wait below would just poll
+      # until it times out; probe and fail early with the fix instead. (The wait and
+      # the delete below name the resource fully qualified: a bare 'certificate' is
+      # ambiguous and resolves to Knative's certificates.networking.internal.knative.dev
+      # CRD on a cluster that has it.)
+      kubernetes.core.k8s_info:
+        api_version: apiextensions.k8s.io/v1
+        kind: CustomResourceDefinition
+        name: certificates.cert-manager.io
+        kubeconfig: "{{ kubeconfig }}"
+      register: istio_gateway_cert_crd_probe
+      when:
+        - with_https is defined and with_https | bool
+        - istio_gateway_cert_manage | default(true) | bool
+
+    - name: "Fail early when https is enabled but cert-manager is not installed"
+      ansible.builtin.fail:
+        msg: >-
+          cert-manager is not installed on this cluster, so the gateway Certificate
+          '{{ istio_gateway_cert_name }}' ({{ istio_gateway_cert_namespace }}) cannot
+          be issued and the https gateway will never come up. Install it with the
+          install path (the certmanager role), e.g.
+          'ansible-playbook playbooks/local.yml --tags install -e @configs/cern.yaml',
+          then re-run --tags apply.
+      when:
+        - with_https is defined and with_https | bool
+        - istio_gateway_cert_manage | default(true) | bool
+        - istio_gateway_cert_crd_probe.resources | default([]) | length == 0
+
     - name: "Read the current gateway certificate issuer"
       ansible.builtin.shell: >
-        {{ kubectl_binary }} get certificate {{ istio_gateway_cert_name }}
+        {{ kubectl_binary }} get certificates.cert-manager.io {{ istio_gateway_cert_name }}
         -n {{ istio_gateway_cert_namespace }}
         -o jsonpath='{.spec.issuerRef.name}'
       register: istio_gateway_cert_issuer_result
       changed_when: false
       failed_when: false
 
+    - name: "Keep the cluster's current gateway certificate issuer (no issuer was given)"
+      # The run does not manage the issuer (istio_gateway_cert_issuer derived to ""),
+      # so render and compare against the issuer already on the cluster: an apply
+      # never downgrades a production certificate. An explicit
+      # -e istio_gateway_cert_issuer wins over the derived default, so it is not ""
+      # here and this task is skipped (the run switches the certificate to it).
+      ansible.builtin.set_fact:
+        istio_gateway_cert_issuer: "{{ istio_gateway_cert_issuer_result.stdout | default('') | trim | default('letsencrypt-staging', true) }}"
+      when: (istio_gateway_cert_issuer | default('') | length) == 0
+
     - name: "Delete the gateway certificate when the issuer changed"
       # cert-manager does not update the issuerRef of an existing Certificate
       # when the Gateway annotation changes; force a re-issue so the new issuer
       # (e.g. letsencrypt after letsencrypt-staging) is used.
       ansible.builtin.shell: >
-        {{ kubectl_binary }} delete certificate {{ istio_gateway_cert_name }}
+        {{ kubectl_binary }} delete certificates.cert-manager.io {{ istio_gateway_cert_name }}
         -n {{ istio_gateway_cert_namespace }}
       when: >
         istio_gateway_cert_issuer_result.rc == 0
         and istio_gateway_cert_issuer_result.stdout != istio_gateway_cert_issuer
+      changed_when: true
+
+    - name: "Read the gateway certificate's last failure"
+      # cert-manager backs off after a failed issuance (starting at ~1h and growing)
+      # and keeps that on the Certificate's status, so a re-run with the same issuer
+      # would just wait the backoff out. A certificate-managing pass (init/apply)
+      # clears it below and makes a fresh ACME request instead.
+      when:
+        - with_https is defined and with_https | bool
+        - istio_gateway_cert_manage | default(true) | bool
+      ansible.builtin.shell: >
+        {{ kubectl_binary }} get certificates.cert-manager.io {{ istio_gateway_cert_name }}
+        -n {{ istio_gateway_cert_namespace }}
+        -o jsonpath='{.status.lastFailureTime}'
+      register: istio_gateway_cert_last_failure
+      changed_when: false
+      failed_when: false
+
+    - name: "Re-issue the gateway certificate when its last attempt failed"
+      # Deleting the stalled Certificate makes cert-manager issue a fresh request
+      # (its CertificateRequest/Order/Challenge go with it); applying the gateway
+      # below re-creates the Certificate from the Gateway's cert-manager annotation.
+      # This is what makes a re-run work after the usual failure - DNS/ports not open
+      # yet - and what a second --tags init (prod=false, staging) needs.
+      when:
+        - with_https is defined and with_https | bool
+        - istio_gateway_cert_manage | default(true) | bool
+        - (istio_gateway_cert_last_failure.stdout | default('') | trim | length) > 0
+      ansible.builtin.shell: >
+        {{ kubectl_binary }} delete certificates.cert-manager.io {{ istio_gateway_cert_name }}
+        -n {{ istio_gateway_cert_namespace }} --ignore-not-found
       changed_when: true
 
     - name: "Render knative gateway manifest"
@@ -54,14 +132,16 @@
       # Quiet poll of the cert-manager Certificate readiness (a shell loop
       # instead of until/retries to avoid FAILED - RETRYING spam). The
       # Certificate is created by cert-manager from the Gateway annotation.
-      when: with_https is defined and with_https | bool
+      when:
+        - with_https is defined and with_https | bool
+        - istio_gateway_cert_manage | default(true) | bool
       ansible.builtin.shell: |
         set -u
         retries={{ istio_gateway_dns_wait_retries }}
         delay={{ istio_gateway_dns_wait_delay }}
         i=0
         while [ "$i" -lt "$retries" ]; do
-          state=$({{ kubectl_binary }} get certificate {{ istio_gateway_cert_name }} -n {{ istio_gateway_cert_namespace }} -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+          state=$({{ kubectl_binary }} get certificates.cert-manager.io {{ istio_gateway_cert_name }} -n {{ istio_gateway_cert_namespace }} -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
           if [ "$state" = "True" ]; then
             echo "Certificate {{ istio_gateway_cert_name }} is ready"
             exit 0
@@ -80,13 +160,50 @@
         msg: >-
           Certificate {{ istio_gateway_cert_name }} did not become ready after
           {{ istio_gateway_dns_wait_retries }} checks. Inspect with 'kubectl
-          describe certificate {{ istio_gateway_cert_name }} -n
+          describe certificates.cert-manager.io {{ istio_gateway_cert_name }} -n
           {{ istio_gateway_cert_namespace }}'. DNS for
           {{ istio_gateway_hostname }} and inbound port 80 must work for the
           ACME http-01 challenge; fix and re-run.
       when:
         - with_https is defined and with_https | bool
+        - istio_gateway_cert_manage | default(true) | bool
         - istio_gateway_cert_result.rc != 0
+
+    - name: "Read the issuer of the issued gateway certificate (real cluster)"
+      # Non-local (real cluster) https flow: the ACME issuance is the external
+      # reachability check. letsencrypt-staging only becomes Ready when DNS and
+      # inbound port 80 (the http-01 challenge) really work from the internet,
+      # and it does not consume the production rate limits, so it is the safe
+      # way to validate before switching to letsencrypt. Read the issuer the
+      # cluster actually used so the check outcome is reported from real state.
+      when:
+        - with_https is defined and with_https | bool
+        - istio_gateway_cert_manage | default(true) | bool
+        - with_cluster is defined and with_cluster not in ['kind', 'minikube']
+      ansible.builtin.shell: >
+        {{ kubectl_binary }} get certificates.cert-manager.io {{ istio_gateway_cert_name }}
+        -n {{ istio_gateway_cert_namespace }}
+        -o jsonpath='{.spec.issuerRef.name}'
+      register: istio_gateway_cert_issued_issuer
+      changed_when: false
+      failed_when: false
+
+    - name: "Print the gateway certificate check result (real cluster)"
+      when:
+        - with_https is defined and with_https | bool
+        - istio_gateway_cert_manage | default(true) | bool
+        - with_cluster is defined and with_cluster not in ['kind', 'minikube']
+      ansible.builtin.debug:
+        msg: "gateway certificate {{ istio_gateway_cert_name }} for {{ istio_gateway_hostname }} is Ready, issued by {{ istio_gateway_cert_issued_issuer.stdout | default(istio_gateway_cert_issuer) }} - DNS and the ACME http-01 challenge (inbound port 80) work from the internet"
+
+    - name: "Print how to move to the production issuer (real cluster, validated on staging)"
+      when:
+        - with_https is defined and with_https | bool
+        - istio_gateway_cert_manage | default(true) | bool
+        - with_cluster is defined and with_cluster not in ['kind', 'minikube']
+        - (istio_gateway_cert_issued_issuer.stdout | default(istio_gateway_cert_issuer)) == 'letsencrypt-staging'
+      ansible.builtin.debug:
+        msg: "staging validated - switch to production with -e prod=true (e.g. --tags apply -e prod=true)"
 
     - name: "Print knative ingress URL"
       ansible.builtin.debug:

@@ -10,7 +10,6 @@
 - name: "Installing fluxcd and doing init of sealed-secrets"
   tags:
     - install
-    - init
   block:
     - name: "Installing fluxcd"
       ansible.builtin.command: "{{ flux_binary }} install --components-extra={{ flux_install_extra_components }} {{ flux_extra_args }}"
@@ -19,7 +18,6 @@
 - name: "Init fluxcd on empty cluster"
   tags:
     - install
-    - init
   block:
     - name: "Installing sealed-secrets helm repository"
       ansible.builtin.command: >

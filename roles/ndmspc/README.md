@@ -28,6 +28,13 @@ room, an `HTTPRoute` matching `?<ndmspc_room_param>=<id>` that points straight a
 that room's revision Service. Steady-state traffic goes gateway → room and never
 touches the router.
 
+The router serves **rooms only**: it loads no macro, so the room actions are all it
+answers — the standalone tools view has nothing to talk to on the entry (a room
+serves its own tools). The server's base actions (`health`, `state`) are built in,
+not loaded from a macro, so a deployment no longer needs `toolBase.C` in its `-m`
+list (`toolNgnt.C` and `toolBrowser.C` are what the rooms load; `ndmspc_tools` adds
+more — see the variables table).
+
 Objects the role creates (in `default`):
 
 - `ndmspc-router` — the entry Service (+ the `DomainMapping` ref).
@@ -35,8 +42,9 @@ Objects the role creates (in `default`):
   create/refresh `serving.knative.dev` `services` and
   `gateway.networking.k8s.io` `httproutes`, read `configmaps`, read
   `revisions` (for the per-room replica count in `room/list`), and read `pods`
-  (a room whose pod the scheduler cannot place is reported as `code=no_capacity`
-  with the scheduler's own message, instead of a timeout that names no cause).
+  (a room whose pod the scheduler cannot place is reported as `pending`, waiting
+  for resources, with `code=no_capacity` and the scheduler's own message, instead
+  of a timeout that names no cause).
 - `ClusterRole`/`ClusterRoleBinding` `ndmspc-router` — read-only, cluster-wide:
   `nodes` (`get`, `list`) and `pods` (`list`). `room/capacity` reports what the
   cluster has (the nodes' allocatable) against what everything already reserves
@@ -57,14 +65,23 @@ eventually delete it. Keep `ndmspc_room_router_name` and
 `ndmspc_room_router_service_account` from starting with `ndmspc_room_prefix`.
 
 The router container receives `NDMSPC_ROOMS=true` (rooms are opt-in in the
-server: it makes `ndmspc-server` register the room router, `Ndmspc::NRoomRouter`),
+server: it makes `ndmspc-server` register the room router, `Ndmspc::NRoomRouter`,
+and register no macro at all - the image CMD's `-m` list is ignored),
 `NDMSPC_ROOM_NAMESPACE`, `NDMSPC_ROOM_PREFIX`, `NDMSPC_ROOM_PARAM`,
-`NDMSPC_ROOM_SKELETON`, `NDMSPC_ROOM_IDLE_TTL` and `NDMSPC_ROOM_URL_BASE`.
+`NDMSPC_ROOM_SKELETON`, `NDMSPC_ROOM_IDLE_TTL`, `NDMSPC_ROOM_WATCH_INTERVAL` and
+`NDMSPC_ROOM_URL_BASE`.
+
+A rooms view does not have to poll: asked over the router's websocket
+(`/ws/root.websocket?rooms=1`), `room/list` subscribes that connection and the
+router pushes the list to it whenever it changes
+(`NDMSPC_ROOM_WATCH_INTERVAL`, default 2s; `0` serves no pushes). Each watcher is
+answered as the caller it registered as, so it sees its own rooms; the HTTP
+action is unchanged.
 
 ### Room router contract (app side)
 
 Implemented in the ndmspc repo as `Ndmspc::NRoomRouter` (`http/room/NRoomRouter.cxx`). It registers
-`/api/room/open`, `/api/room/status`, `/api/room/list` and `/api/room/close`.
+`/api/room/open`, `/api/room/status`, `/api/room/list`, `/api/room/upgrade` and `/api/room/close`.
 The **room id goes in the request body** (`{"room": "<id>"}`) — `/api/room/open`
 must not carry the room *query parameter*, or once the room's HTTPRoute exists
 the gateway would route that call to the room instead of the router.
@@ -90,12 +107,46 @@ the gateway would route that call to the room instead of the router.
    to the room, so HTTP and WebSocket co-locate.
 
 A 3xx redirect is **not** used: the ROOT `THttpServer` cannot set a redirect
-status, hence the JSON URL hand-off. Rooms idle longer than
-`NDMSPC_ROOM_IDLE_TTL` are deleted (route, then Service) by a sweep run on each
-router request.
+status, hence the JSON URL hand-off. Rooms nothing has wanted for
+`NDMSPC_ROOM_IDLE_TTL` are deleted (route, then Service) by a sweep run on
+`room/list`, `room/status` and `room/open`.
+
+A room counts as wanted when it was asked about **or** when its pod is running:
+traffic into a room goes gateway → room and never reaches the router, so a pod
+that is still up — anything using the room keeps it up, a WebSocket included — is
+the router's only evidence that somebody is in it. Such a room is never swept, and
+every read that finds it running moves its idle clock forward (so its countdown
+never runs out while it is in use); the clock only starts once the pod has gone.
 
 Rooms carry the `ndmspc.io/room` label; `clean` deletes them by label (they are
 not part of any manifest).
+
+### Room image and upgrades
+
+A room is created on the skeleton image and **keeps it**: the tag is pinned per room (the Service
+annotation `ndmspc.io/room-image`, reported as `image`/`imageTag` by `room/list` and `room/status`),
+so re-opening a room never moves it and a new `ndmspc_version` does not roll existing rooms — it only
+changes what the *next* new room is created on. `room/list` reports `imageTags` (the tags
+`ndmspc_room_image_tags` names, plus the deployment's current tag) and `currentTag`, which the room
+view offers in its **Update** dialog.
+
+`/api/room/upgrade` (POST) rolls **one** room onto a chosen tag — a newer one to upgrade, an older one
+to revert:
+
+```json
+{"room": "abcd123", "tag": "v1.4.0", "force": false, "wait": false}
+```
+
+The roll runs in the background (`wait` defaults to true, as `room/open`); a room somebody is in is
+refused with `code: in_use` unless `force: true` is passed. Set `ndmspc_room_auto_update: true` to
+restore the older behaviour where the router converges every idle room onto the skeleton image on
+start (`NDMSPC_ROOM_AUTO_UPDATE`); off (the default) a room moves only when upgraded explicitly.
+
+Besides a tag, `room/upgrade` accepts a full `image` the room has run — a rollback. `room/status`
+reports the images a room has actually run as `versions` (its Knative revisions, newest first, each with
+`image`/`imageTag`/`created`); the rooms view's Update dialog lists those beside the deployment tags, so
+a room can be rolled back to a version whose tag the deployment no longer offers. Revisions age out
+under Knative's `config-gc`.
 
 ### Using the room API
 
@@ -152,9 +203,23 @@ curl -s -X POST -H 'Content-Type: application/json' \
 
 After `room/open`, send clients to the returned `url`; anything carrying
 `?room=<id>` is routed by the gateway straight to that room (HTTP and WebSocket
-alike), so a room's users share one instance. Rooms untouched for
-`ndmspc_room_idle_ttl` (default `1h`) are deleted automatically — including
-rooms left over from before a router restart (it adopts them by label).
+alike), so a room's users share one instance. Rooms nothing has wanted for
+`ndmspc_room_idle_ttl` (default `24h`) are deleted automatically — including
+rooms left over from before a router restart (it adopts them by label). A room
+somebody is in is not idle, so it is kept for as long as it is used: see
+[the sweep](#room-router-one-service-per-room).
+
+A room the cluster has **no room for** is a state, not a failure: `room/open`
+answers `state=pending` with `code=no_capacity` and the scheduler's own message
+(`... 1 Insufficient cpu ...`), and `room/list`/`room/status` keep reporting it
+that way. The room's Service is kept — it is what the cluster still has to place a
+pod for — so the room comes up by itself once there is room for it, and the next
+`room/list` or `room/status` pins its route and reports it ready. Nothing has to
+be opened again, and nobody has to be told twice: the room is simply waiting.
+A creation that genuinely *fails* (a bad image, a container that keeps dying, a
+timeout) is the other thing: it leaves nothing behind — the router deletes the
+half-created Service and HTTPRoute, so the next `room/open` creates the room from
+scratch, and the reason is reported until then.
 
 A WebSocket client connects to the room's own pod through the same query
 parameter (`http`→`ws`, `https`→`wss`):
@@ -235,12 +300,12 @@ ansible-playbook playbooks/local.yml --tags restore -e with_ndmspc=true \
 
 The ndmspc image does **not** load the Slurm macro by default. Running the play with
 `-e with_slurm=true` makes the ndmspc role add `toolSlurm.C` to the server's `-m` list —
-for every **room** — by repeating the image's own CMD with the macro appended (the image
-ENTRYPOINT is tini, so args without command would make it exec `-m`). With the room router
-enabled the entry Service is the router, which loads no macro (a non-router entry server
-would need the same Slurm REST credentials as a room; use rooms instead).
-Without `with_slurm` nothing changes: no command/args are set and the image CMD runs
-unmodified. An explicit `ndmspc_command`/`ndmspc_args` also wins, and the role adds nothing.
+for every **room** and for a non-router entry server. The role names the whole list itself
+(`ndmspc_macros`: the standard tools, `toolSlurm.C` when enabled, then `ndmspc_tools`) as
+`/bin/bash -c "ndmspc-server -m … --html …"`, so it does not depend on what the image's own
+CMD names. With the room router enabled the entry Service is the router, which loads no
+macro (a non-router entry server would need the same Slurm REST credentials as a room; use
+rooms instead). An explicit `ndmspc_command`/`ndmspc_args` wins, and the role adds nothing.
 
 The macro submits over **REST** to slurmrestd (`slurm-restapi`, port `6820`, in the `slurm`
 namespace), identifying the request with the `X-SLURM-USER-NAME` / `X-SLURM-USER-TOKEN`
@@ -260,7 +325,7 @@ flags (`extra`) have no REST equivalent and are rejected. `NDMSPC_SLURM_RUN` (th
 wrapper, default `/usr/bin/ndmspc-run`) still applies: the job runs that wrapper with the
 submitted `command`.
 
-`tasks/slurm_token.yml` mints the token on every `install`/`init`/`apply` run and fails early
+`tasks/slurm_token.yml` mints the token on every `install`/`apply` run and fails early
 when `slurm-restapi` or the controller pod is missing, rather than deploying rooms whose
 Slurm calls all fail. The token is SlurmUser-equivalent — it is mounted as a file rather
 than exported as a variable, and anything that can read it can submit as `slurm` (so
@@ -317,6 +382,9 @@ curl -s "$URL/api/slurm/nodes?$PARAM&token=$TOKEN"   # sinfo --json    -> nodes/
 | `ndmspc_log_level` | `DEBUG` | `NDMSPC_LOG_LEVEL` env |
 | `ndmspc_vite_api_servers` | `Prod|<external_url>/api,Devel|http://localhost:8080/api` | `VITE_NDMSPC_API_SERVERS` env; `Prod` tracks `ndmspc_external_url` with the `/api` path |
 | `ndmspc_vite_env` | `{}` | `VITE_*` settings this deployment gives the page **at runtime**, as name → value (e.g. `VITE_NDMSPC_SERVICES: "rooms,room,tools"`). Rendered into the entry Service and every room; the server hands them to the page — see "Runtime settings for the page" |
+| `ndmspc_browser_max_curves` | `10` | `NDMSPC_BROWSER_MAX_CURVES`: how many curves a `THnSparse` projection canvas keeps; the browser macro drops the oldest past it |
+| `ndmspc_room_timeout_seconds` | `3600` | `timeoutSeconds` on the entry Service and in the room skeleton: how long the platform may keep one request open. A room's WebSocket is one request, so Knative's 300s default disconnects a session every five minutes; the ceiling is `knative_max_revision_timeout_seconds` |
+| `ndmspc_memory_warning` / `_critical` | `75` / `90` | `VITE_NDMSPC_MEMORY_WARNING` / `_CRITICAL`: the room's RSS against its pod limit (a percentage) at which the info panel's Memory line turns amber / red. Page settings, injected like `ndmspc_vite_env` |
 | `ndmspc_oidc_issuer` | empty | OIDC issuer the **server** verifies bearer tokens against (`NDMSPC_OIDC_ISSUER`), on the entry and in every room. Empty disables authentication — see "Sign-in (OIDC)" |
 | `ndmspc_oidc_audience` | `ndmspc` | Required `aud` claim (`NDMSPC_OIDC_AUDIENCE`). It must be the value the provider really puts in `aud`: CERN SSO stamps the Client ID of the client that obtained the token, a provider whose mapper you configure yourself uses the mapper's value |
 | `ndmspc_oidc_ca_file` / `ndmspc_oidc_ca_path` | empty | CA bundle / hashed-CA directory when the issuer's certificate is not in the system trust store |
@@ -329,8 +397,9 @@ curl -s "$URL/api/slurm/nodes?$PARAM&token=$TOKEN"   # sinfo --json    -> nodes/
 | `ndmspc_target` | `1` | Autoscaler concurrency target per pod |
 | `ndmspc_container_concurrency` | `100` | `containerConcurrency` — hard in-flight ceiling per entry pod |
 | `ndmspc_web_container_concurrency` | `100` | Value used for `ndmspc_container_concurrency` |
+| `ndmspc_tools` | `[]` | Extra macros every server loads — the entry (when it serves macros) and every room — on top of the standard tools (`toolNgnt.C`, `toolBrowser.C`, and `toolSlurm.C` with `with_slurm`). Each entry is used verbatim, as the server's `-m` takes it, and a **bare name** (no directory) is resolved against the entry before it — the image's macro directory, since the standard tools come first: `-e ndmspc_tools='["toolSchema.C"]'` adds it from `/usr/share/ndmspc/macros/tools`, while `-e ndmspc_tools='["/opt/ndmspc/tools/toolX.C","https://example.org/toolY.C"]'` names paths elsewhere and a remote URL. Naming anything here takes effect on the next apply (the role names the whole list on the command line, rather than relying on the image's own CMD); `ndmspc_command`/`ndmspc_args` still replace the whole command and win |
 | `ndmspc_room_max_connections` | `100` | Concurrency ceiling written into the room skeleton (`containerConcurrency` + autoscaler `target`): one room is one pod, so it must hold all of the room's members |
-| `ndmspc_room_profiles` | `small` (250m·256Mi → 1·1Gi), `medium` (500m·512Mi → 2·2Gi), `large` (1·1Gi → 4·4Gi) | The **pod profiles** a room can be created with, written into the room skeleton as its `profiles` (`cpu_request`/`cpu_limit`/`memory_request`/`memory_limit` each). The router welds the chosen profile's resources onto the room's container, so requests are what the scheduler reserves per room (`room/open` reports `no_capacity` with its message when a room cannot be placed) and `room/list` reports both, which is what the rooms table shows. Names are free; a deployment with no profiles gets rooms with no resources of their own |
+| `ndmspc_room_profiles` | `small` (250m·256Mi → 1·1Gi), `medium` (500m·512Mi → 2·2Gi), `large` (1·1Gi → 4·4Gi) | The **pod profiles** a room can be created with, written into the room skeleton as its `profiles` (`cpu_request`/`cpu_limit`/`memory_request`/`memory_limit` each). The router welds the chosen profile's resources onto the room's container, so requests are what the scheduler reserves per room: a room the cluster has no room for is reported as `pending` (waiting for resources) with `code=no_capacity` and its message, and `room/list` reports both, which is what the rooms table shows. Names are free; a deployment with no profiles gets rooms with no resources of their own |
 | `ndmspc_room_profile_default` | `small` | Which profile a room gets when `room/open` names none. Must name one of `ndmspc_room_profiles` — a skeleton that offers profiles without a default is refused (the router says so) |
 | `ndmspc_room_router_enabled` | `false` | Room router mode: the entry Service is the router; it creates per-room Services + HTTPRoutes |
 | `ndmspc_room_router_name` | `ndmspc-router` | Router (entry) Service name; becomes the `DomainMapping` target. Must NOT start with `ndmspc_room_prefix` — a router inside the room namespace is a name a room can ask for |
@@ -340,10 +409,13 @@ curl -s "$URL/api/slurm/nodes?$PARAM&token=$TOKEN"   # sinfo --json    -> nodes/
 | `ndmspc_room_skeleton_name` | `ndmspc-room-skeleton` | ConfigMap holding the room skeleton (`room-skeleton.json`: the room Service spec, route parentRef and hostname) |
 | `ndmspc_room_prefix` | `ndmspc-room-` | Room resource name prefix |
 | `ndmspc_room_param` | `room` | Query parameter that identifies a room |
-| `ndmspc_room_idle_ttl` | `1h` | Idle time before the router deletes a room |
+| `ndmspc_room_idle_ttl` | `24h` | How long a room may go unused — nothing asks the router about it and its pod is not running — before the router deletes it (route, then Service). A room somebody is in is never swept. Counted from when the room's pod stops reporting (Knative's scaling to zero — see the `knative` role) and kept on the room's own Service, so a router that is rolled resumes each room's remaining time instead of handing every room a fresh TTL |
+| `ndmspc_room_watch_interval` | `2s` | How often the router pushes the rooms list to a watcher (a view that asks for it over the websocket, which is what lets a rooms view stop polling). `0` serves no pushes |
+| `ndmspc_room_image_tags` | `[<ndmspc_version or next>]` | Image tags a room may be rolled onto (`room/upgrade`, the room view's Update dialog), rendered into the skeleton as `imageTags`. The deployment's current tag is always offered too; list older tags to make them revert targets. A room is created on the skeleton image and keeps it until upgraded — a new tag alone does not move existing rooms |
+| `ndmspc_room_auto_update` | `false` | Roll every idle room onto the skeleton image when the router starts (`NDMSPC_ROOM_AUTO_UPDATE`). Off: rooms move only via `room/upgrade`. `true` restores the older converge-on-restart behaviour. A room in use is left alone either way |
 | `ndmspc_room_router_ws` | `true` | Serve the WebSocket endpoint on the router. With `false` the router serves no websocket at all (`NDMSPC_WS=false`); room clients are unaffected, since a connection naming a room is routed to that room's own pod |
 | `ndmspc_room_backup_path` | `~/.ndmspc/env/<cluster>/ndmspc-rooms.json` | Where `--tags backup` writes the exported rooms and their sessions |
-| `ndmspc_rooms_restore_enabled` | `false` | Run a restore: `--tags restore`, and `install`/`init`/`apply` or a full run once set (a restore creates rooms, so it is never implicit) |
+| `ndmspc_rooms_restore_enabled` | `false` | Run a restore: `--tags restore`, and `install`/`apply` or a full run once set (a restore creates rooms, so it is never implicit) |
 | `ndmspc_rooms_restore_file` | empty (the committed `files/ndmspc-rooms.json`) | Document a restore replays; commit the backup under that name, or point it at any exported file |
 | `ndmspc_rooms_restore_timeout` | `600` | Seconds the restore request may take (≈45s per room) |
 | `ndmspc_disable_http2` | auto (`true` for kourier) | Add `kourier.knative.dev/disable-http2: "true"` (WebSocket compat). Kourier defaults to h2c which breaks `ws://`; set `false` to disable HTTP/1.1 forcing |
@@ -374,7 +446,7 @@ Room router (one Service per room, istio ingress):
 ```yaml
 ndmspc_room_router_enabled: true
 # ndmspc_room_param: room          # clients use ?room=<id>
-# ndmspc_room_idle_ttl: 1h         # idle rooms are deleted
+# ndmspc_room_idle_ttl: 24h        # unused rooms are deleted; a room in use never is
 # ndmspc_room_router_ws: false     # no websocket on the entry service (HTTP-only clients)
 ```
 
@@ -395,6 +467,11 @@ ndmspc_vite_env:
 
 They are rendered into the entry Service **and** into every room (both serve the page), so a room
 gets the same settings as the entry. Changing them needs only another apply — no page rebuild.
+
+Two limits are rendered the same way but from their own variables, so a deployment sets them
+directly: `VITE_NDMSPC_MEMORY_WARNING` / `_CRITICAL` (`ndmspc_memory_warning` / `ndmspc_memory_critical`)
+colour the room info panel's Memory line. The browser's overlay cap is the server's own setting,
+`NDMSPC_BROWSER_MAX_CURVES` (`ndmspc_browser_max_curves`), which the browser macro reads.
 
 **Only public values belong here.** A `VITE_*` value is visible to anyone who can load the page
 (the server sends it, and the build would have inlined it anyway), so never put a secret in one.
@@ -507,12 +584,19 @@ ansible-playbook playbooks/local.yml --tags apply \
     -e ndmspc_image=registry.gitlab.com/ndmspc/ndmspc/base:next
 ```
 
-The `apply` tag also re-applies the knative gateway TLS/issuer configuration
-(no-op unless `istio_gateway_cert_issuer` changed).
+The `apply` tag also re-applies the knative gateway TLS/issuer configuration,
+keeping the issuer already on the cluster (apply does not change it unless you
+pass `-e istio_gateway_cert_issuer=<name>`).
+
+Rooms are **not** moved by a new image by default: each room keeps the tag it was
+created on (see "Room image and upgrades"), and moves when the room view's Update
+action — or `room/upgrade` — rolls it. Set `-e ndmspc_room_auto_update=true` to
+converge every idle room onto the new image on the router's restart instead.
 
 ## Tags
 
-- `install` / `init` — deploy (remove + install)
+- `install` — deploy (remove + install); `init` does not deploy ndmspc (init is the
+  platform + gateway + certificate pass — see the knative role)
 - `apply` — lightweight in-place manifest re-apply (`apply_manifest.yml`):
   render + apply + wait Ready, picking up changes like image, domain,
   autoscaling and room mode (the router RBAC + skeleton in router mode)
@@ -522,4 +606,4 @@ The `apply` tag also re-applies the knative gateway TLS/issuer configuration
 - `backup` — export the rooms and their sessions to `ndmspc_room_backup_path`
 - `restore` — ensure and replay the rooms in `ndmspc_rooms_restore_file` (additive; alone it
   still needs `ndmspc_rooms_restore_enabled=true`, and it also runs with that flag on
-  `install` / `init` / `apply` so a deployment can come up with its rooms)
+  `install` / `apply` so a deployment can come up with its rooms)

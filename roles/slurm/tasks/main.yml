@@ -4,7 +4,6 @@
     file: install.yml
   tags:
     - install
-    - init
     - apply
 
 - name: "Remove slurm"

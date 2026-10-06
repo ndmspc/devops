@@ -17,7 +17,7 @@
 
     - name: "Show what apply converges (https + istio gateway-api ingress)"
       ansible.builtin.debug:
-        msg: "apply converges in place: the ndmspc Knative Service rolls a new revision, and the gateway certificate is re-issued when istio_gateway_cert_issuer changed (e.g. letsencrypt-staging -> letsencrypt)."
+        msg: "apply converges in place: the ndmspc Knative Service rolls a new revision, and the gateway certificate is only changed when you ask for it (the certificate belongs to the init pass: --tags init uses letsencrypt-staging, -e prod=true switches to letsencrypt)."
       when: >
         (with_https is defined and with_https | bool)
         and (knative_ingress is defined and knative_ingress == "istio")

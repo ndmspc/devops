@@ -21,7 +21,6 @@
 # exported as an environment variable.
 #
 {% set ndmspc_slurm_client = ndmspc_http_slurm | bool %}
-{% set ndmspc_slurm_cmd = ndmspc_http_slurm | bool and ndmspc_args is undefined %}
 {# The pod profiles as the skeleton's `profiles`: built here and emitted with to_json, so the commas
    and the quoting of the JSON below are never hand-managed. `| string` keeps a number a deployment
    may have written (cpu_limit: 2) a quantity string, which is what Kubernetes expects. #}
@@ -53,6 +52,12 @@
 {% for ndmspc_vite_key, ndmspc_vite_value in (ndmspc_vite_env | default({})).items() %}
 {% set _ = ndmspc_room_env.append({'name': ndmspc_vite_key, 'value': ndmspc_vite_value}) %}
 {% endfor %}
+{# Browser memory limits: the overlay cap is the server's (the browser macro reads it), the two
+   thresholds are page settings the room hands to the page it serves. See the role defaults. #}
+{% set _ = ndmspc_room_env.extend([
+  {'name': 'NDMSPC_BROWSER_MAX_CURVES', 'value': ndmspc_browser_max_curves | string},
+  {'name': 'VITE_NDMSPC_MEMORY_WARNING', 'value': ndmspc_memory_warning | string},
+  {'name': 'VITE_NDMSPC_MEMORY_CRITICAL', 'value': ndmspc_memory_critical | string}]) %}
 {# Bearer-token authentication, the same as the entry's: a room checks the tokens the page got
    from the provider (see ndmspc_oidc_issuer in the role defaults). #}
 {% if ndmspc_oidc_issuer | default('') | length > 0 %}
@@ -81,6 +86,7 @@ data:
       "routeParentRef": {"name": "knative-gateway", "namespace": "{{ istio_install_namespace | default('istio-system') }}"},
       "routeHostname": "{{ ndmspc_domain }}",
       "defaultProfile": "{{ ndmspc_room_profile_default }}",
+      "imageTags": {{ ndmspc_room_image_tags | to_json }},
       "profiles": {{ ndmspc_room_profile_json | to_json }},
       "serviceSpec": {
         "template": {
@@ -94,12 +100,13 @@ data:
           },
           "spec": {
             "containerConcurrency": {{ ndmspc_room_max_connections }},
+            "timeoutSeconds": {{ ndmspc_room_timeout_seconds }},
             "containers": [
               {
                 "image": "{{ ndmspc_image }}",
 {% if ndmspc_args is defined %}
                 "args": {{ ndmspc_args | to_json }},
-{% elif ndmspc_slurm_cmd %}
+{% else %}
                 "command": ["/bin/bash", "-c"],
                 "args": ["{{ ndmspc_server_args }}"],
 {% endif %}

@@ -1,8 +1,8 @@
 # cert-manager ACME ClusterIssuers.
 # Rendered for every entry in certmanager_issuers. Referenced by name on the
 # external knative gateway (istio_gateway_cert_issuer, knative role):
-#   istio_gateway_cert_issuer=letsencrypt-staging (default, rate-limit safe)
-#   istio_gateway_cert_issuer=letsencrypt       (production, once validated)
+#   istio_gateway_cert_issuer=letsencrypt-staging (--tags init, rate-limit safe)
+#   istio_gateway_cert_issuer=letsencrypt       (-e prod=true, production)
 # Each issuer may define an optional 'solvers' list to override the default
 # http01 solver (e.g. for DNS-01). Otherwise the http01 solver is rendered as
 # a gatewayHTTPRoute targeting certmanager_http01_gateway_name when set (cern:
