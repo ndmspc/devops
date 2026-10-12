@@ -60,10 +60,17 @@ spec:
             - name: {{ ndmspc_vite_key }}
               value: {{ ndmspc_vite_value | to_json }}
 {% endfor %}
-            # The browser's overlay cap (the macro reads NDMSPC_BROWSER_MAX_CURVES) and the page's
-            # memory-warning thresholds (written into the page it serves). See the role defaults.
+            # The browser's overlay cap (the macro reads NDMSPC_BROWSER_MAX_CURVES), the room's own
+            # file-browser ceilings, and the page's memory-warning thresholds (written into the page
+            # it serves). See the role defaults.
             - name: NDMSPC_BROWSER_MAX_CURVES
               value: "{{ ndmspc_browser_max_curves }}"
+            - name: NDMSPC_ROOM_MAX_FILE_SIZE
+              value: "{{ ndmspc_room_max_file_size }}"
+            - name: NDMSPC_ROOM_MAX_STORAGE
+              value: "{{ ndmspc_room_max_storage }}"
+            - name: NDMSPC_BUSY_BROADCAST
+              value: "{{ ndmspc_busy_broadcast | bool | lower }}"
             - name: VITE_NDMSPC_MEMORY_WARNING
               value: {{ ndmspc_memory_warning | to_json }}
             - name: VITE_NDMSPC_MEMORY_CRITICAL
@@ -87,6 +94,16 @@ spec:
             - name: NDMSPC_OIDC_ALLOW_INSECURE_HTTP
               value: "true"
 {% endif %}
+{% endif %}
+{% if ndmspc_allowed_users | default('') | length > 0 %}
+            # Who may enter, after authentication (see ndmspc_allowed_users in the role defaults). A user
+            # on the list is an owner; one not on it is a guest (read-only) unless the mode is "deny".
+            - name: NDMSPC_ALLOWED_USERS
+              value: {{ ndmspc_allowed_users | to_json }}
+            - name: NDMSPC_ACCESS_DENIED_MESSAGE
+              value: {{ ndmspc_access_denied_message | to_json }}
+            - name: NDMSPC_ALLOWED_USERS_MODE
+              value: {{ ndmspc_allowed_users_mode | to_json }}
 {% endif %}
 {% if ndmspc_room_router_enabled | bool %}
             # The room router contract (see the role README): the router reads the

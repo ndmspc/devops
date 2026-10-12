@@ -71,12 +71,12 @@ and register no macro at all - the image CMD's `-m` list is ignored),
 `NDMSPC_ROOM_SKELETON`, `NDMSPC_ROOM_IDLE_TTL`, `NDMSPC_ROOM_WATCH_INTERVAL` and
 `NDMSPC_ROOM_URL_BASE`.
 
-A rooms view does not have to poll: asked over the router's websocket
-(`/ws/root.websocket?rooms=1`), `room/list` subscribes that connection and the
-router pushes the list to it whenever it changes
-(`NDMSPC_ROOM_WATCH_INTERVAL`, default 2s; `0` serves no pushes). Each watcher is
-answered as the caller it registered as, so it sees its own rooms; the HTTP
-action is unchanged.
+A rooms view does not have to poll: it opens the router's websocket
+(`/ws/root.websocket?rooms=1`) and says what it is showing with `ndmspc/room/watch`
+(`topics`: `rooms`, and `room/<id>` for one room's session); the router then pushes those topics to it
+whenever they change (`NDMSPC_ROOM_WATCH_INTERVAL`; `0` serves no pushes, and is the default - a
+deployment opts in). Each watcher is answered as the caller it registered as, so it sees its own
+rooms; the HTTP actions are unchanged.
 
 ### Room router contract (app side)
 
@@ -389,6 +389,9 @@ curl -s "$URL/api/slurm/nodes?$PARAM&token=$TOKEN"   # sinfo --json    -> nodes/
 | `ndmspc_oidc_audience` | `ndmspc` | Required `aud` claim (`NDMSPC_OIDC_AUDIENCE`). It must be the value the provider really puts in `aud`: CERN SSO stamps the Client ID of the client that obtained the token, a provider whose mapper you configure yourself uses the mapper's value |
 | `ndmspc_oidc_ca_file` / `ndmspc_oidc_ca_path` | empty | CA bundle / hashed-CA directory when the issuer's certificate is not in the system trust store |
 | `ndmspc_oidc_allow_insecure_http` | `false` | Allow an `http://` issuer — local development only |
+| `ndmspc_allowed_users` | empty | The **owner** list (`NDMSPC_ALLOWED_USERS`), on the entry/router and in every room: a comma-separated list of user names, emails or subjects, each matched case-insensitively against whichever the authenticated caller is known by. Everyone on it has full access; empty (the default) makes everyone an owner |
+| `ndmspc_access_denied_message` | `Request access via email (martin.vala@cern.ch)` | `NDMSPC_ACCESS_DENIED_MESSAGE`: what a user refused by the list is shown — used only in `deny` mode |
+| `ndmspc_allowed_users_mode` | `guest` | `NDMSPC_ALLOWED_USERS_MODE`: what an authenticated user **not** on the list gets — `guest` (default) admits them **read-only**; `deny` refuses them outright |
 | `ndmspc_domain` | `ndmspc.127.0.0.1.sslip.io` (kind/minikube), **required** on real clusters | Public domain (DomainMapping). On a real cluster (cern) you MUST pass it: `-e ndmspc_domain=...` |
 | `ndmspc_external_url` | computed | External URL printed after deploy/verify — adds the kind host port for kind/minikube, `https://` domain for cern |
 | `ndmspc_external_port` | `8009` | Host port appended to the URL on kind/minikube (host 8009 → node 31080) |
@@ -410,7 +413,7 @@ curl -s "$URL/api/slurm/nodes?$PARAM&token=$TOKEN"   # sinfo --json    -> nodes/
 | `ndmspc_room_prefix` | `ndmspc-room-` | Room resource name prefix |
 | `ndmspc_room_param` | `room` | Query parameter that identifies a room |
 | `ndmspc_room_idle_ttl` | `24h` | How long a room may go unused — nothing asks the router about it and its pod is not running — before the router deletes it (route, then Service). A room somebody is in is never swept. Counted from when the room's pod stops reporting (Knative's scaling to zero — see the `knative` role) and kept on the room's own Service, so a router that is rolled resumes each room's remaining time instead of handing every room a fresh TTL |
-| `ndmspc_room_watch_interval` | `2s` | How often the router pushes the rooms list to a watcher (a view that asks for it over the websocket, which is what lets a rooms view stop polling). `0` serves no pushes |
+| `ndmspc_room_watch_interval` | `0s` | How often the router pushes the rooms list to a watcher (a view that watches it over the websocket). Off by default, so a deployment opts in: a tick reads the cluster once per distinct caller and each watcher holds a connection thread, so set it (e.g. `5s`) to serve pushes |
 | `ndmspc_room_image_tags` | `[<ndmspc_version or next>]` | Image tags a room may be rolled onto (`room/upgrade`, the room view's Update dialog), rendered into the skeleton as `imageTags`. The deployment's current tag is always offered too; list older tags to make them revert targets. A room is created on the skeleton image and keeps it until upgraded — a new tag alone does not move existing rooms |
 | `ndmspc_room_auto_update` | `false` | Roll every idle room onto the skeleton image when the router starts (`NDMSPC_ROOM_AUTO_UPDATE`). Off: rooms move only via `room/upgrade`. `true` restores the older converge-on-restart behaviour. A room in use is left alone either way |
 | `ndmspc_room_router_ws` | `true` | Serve the WebSocket endpoint on the router. With `false` the router serves no websocket at all (`NDMSPC_WS=false`); room clients are unaffected, since a connection naming a room is routed to that room's own pod |
@@ -502,6 +505,15 @@ send:
    ndmspc_oidc_issuer: "https://auth.cern.ch/auth/realms/cern"
    ndmspc_oidc_audience: "ndmspc-dev-direct-kind"
    ```
+
+**Who may enter.** Once a user is authenticated, an optional list decides their role. Set
+`ndmspc_allowed_users` to a comma-separated list of user names, emails or subjects (each matched
+case-insensitively against whichever the caller is known by) — everyone on it is an **owner**. Leave it
+empty (the default) and everyone who authenticates is an owner. A user **not** on the list is a
+**guest** by default: read-only everywhere — they may list rooms and view one through its read-only
+link, but every write is refused with `code: read_only`. Set `ndmspc_allowed_users_mode: "deny"` to
+refuse a non-listed user outright instead, showing `ndmspc_access_denied_message`. All three are
+rendered into the entry and every room, so the two halves agree.
 
 At the provider, the client has to be set up for this deployment:
 

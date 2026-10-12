@@ -53,9 +53,13 @@
 {% set _ = ndmspc_room_env.append({'name': ndmspc_vite_key, 'value': ndmspc_vite_value}) %}
 {% endfor %}
 {# Browser memory limits: the overlay cap is the server's (the browser macro reads it), the two
-   thresholds are page settings the room hands to the page it serves. See the role defaults. #}
+   thresholds are page settings the room hands to the page it serves. The file-browser ceilings are
+   the room's own (the server enforces them and reports them to the page). See the role defaults. #}
 {% set _ = ndmspc_room_env.extend([
   {'name': 'NDMSPC_BROWSER_MAX_CURVES', 'value': ndmspc_browser_max_curves | string},
+  {'name': 'NDMSPC_ROOM_MAX_FILE_SIZE', 'value': ndmspc_room_max_file_size | string},
+  {'name': 'NDMSPC_ROOM_MAX_STORAGE', 'value': ndmspc_room_max_storage | string},
+  {'name': 'NDMSPC_BUSY_BROADCAST', 'value': ndmspc_busy_broadcast | bool | lower},
   {'name': 'VITE_NDMSPC_MEMORY_WARNING', 'value': ndmspc_memory_warning | string},
   {'name': 'VITE_NDMSPC_MEMORY_CRITICAL', 'value': ndmspc_memory_critical | string}]) %}
 {# Bearer-token authentication, the same as the entry's: a room checks the tokens the page got
@@ -73,6 +77,14 @@
 {% if ndmspc_oidc_allow_insecure_http | bool %}
 {% set _ = ndmspc_room_env.append({'name': 'NDMSPC_OIDC_ALLOW_INSECURE_HTTP', 'value': 'true'}) %}
 {% endif %}
+{% endif %}
+{# Who may enter, after authentication: the same list as the entry's, so a room refuses the same users
+   the router does (see ndmspc_allowed_users in the role defaults). #}
+{% if ndmspc_allowed_users | default('') | length > 0 %}
+{% set _ = ndmspc_room_env.extend([
+  {'name': 'NDMSPC_ALLOWED_USERS', 'value': ndmspc_allowed_users},
+  {'name': 'NDMSPC_ACCESS_DENIED_MESSAGE', 'value': ndmspc_access_denied_message},
+  {'name': 'NDMSPC_ALLOWED_USERS_MODE', 'value': ndmspc_allowed_users_mode}]) %}
 {% endif %}
 ---
 apiVersion: v1

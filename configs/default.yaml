@@ -1,0 +1,184 @@
+# ---------------------------------------------------------------------------
+# NDMSPC deployment — the reference configuration (a default kind cluster).
+#
+# Nothing here is in effect: every setting is shown commented, at the value a default kind cluster
+# uses (or the role's own default, where the cluster does not set one), with a note on what it does.
+# To deploy a cluster, copy this file to `configs/<cluster>.yaml`, uncomment what differs, and run:
+#
+#   ansible-playbook playbooks/local.yml --tags install -e @configs/kind.yaml
+#
+# The per-cluster files (`kind.yaml`, `cern.yaml`) hold ONLY the values they set, with no commentary —
+# this file is the one that explains them. A cluster file is applied on top of the role defaults, so
+# anything it leaves out keeps the value documented here.
+#
+# `configs/` is not committed (a cluster file may name hosts, domains and tokens); only this file is,
+# so a fresh checkout has the reference to write a cluster file from.
+# ---------------------------------------------------------------------------
+
+# --- The cluster and its tooling -------------------------------------------
+
+# Which cluster to act on: `kind` or `minikube` create and use a local cluster; `cern` (any real
+# cluster) uses one that already exists. This also picks the default domain and the kubeconfig below.
+#with_cluster: "kind"
+
+# The container tool used for a local cluster (its images and local registry).
+#container_tool: "podman"
+
+# The kubeconfig this cluster owns, so two clusters never share one file. Left to the role default it
+# is `~/.kube/config`; a local cluster keeps its own (`config_kind`) so `kind create/delete` never
+# touches the CERN one.
+#kubeconfig: "{{ lookup('ansible.builtin.env', 'HOME') }}/.kube/config_kind"
+
+# --- What gets installed ---------------------------------------------------
+
+# Knative Serving (the platform the router and room Services run on) and the ndmspc server.
+#with_knative: "true"
+#with_ndmspc: "true"
+
+# The Slurm macro and a Slurm cluster for rooms to submit to (normally only on a local cluster).
+#with_slurm: "true"
+
+# Keycloak as a local identity provider for development, and the realm it seeds.
+#with_keycloak: "true"
+#keycloak_dev_init: "true"
+#keycloak_dev_init_idps_enabled: "cern"
+#keycloak_dev_init_idps_env_file: "~/.ndmspc/keycloak-idp.env"
+
+# --- Images ----------------------------------------------------------------
+
+# The ndmspc release to run: the room image and the Slurm worker image both follow it (the CI publishes
+# both from the same git tag). Bump this to move the deployment to another release. A local build sets
+# it to the tag `scripts/local-image.sh` pushed instead.
+#ndmspc_version: "v1.4.0-rc37"
+
+# The image tags a room may be rolled onto (the room view's Update dialog). `scripts/local-image.sh`
+# tags a local build `local-<timestamp>` and `local`; a deployment on released images lists its release
+# tags here instead. The deployment's own tag is always offered on top of these.
+#ndmspc_room_image_tags: ["local"]
+
+# --- The room router -------------------------------------------------------
+
+# One Knative Service per room, with the always-on entry Service as the router. Requires the
+# istio/gateway-api ingress (the router writes one HTTPRoute per room).
+#ndmspc_room_router_enabled: "true"
+
+# How long a room may go unused before the router sweeps it. Unused means nothing asked the router
+# about it AND its pod is not running; a room somebody is in (an open WebSocket counts) is never swept.
+# Lower it (-e ndmspc_room_idle_ttl=1m) to watch the sweep while testing.
+#ndmspc_room_idle_ttl: "24h"
+
+# How often the router pushes the rooms list to a watcher over the websocket. `0` turns watching off;
+# the room view then falls back to its own refresh interval. A short value is cheap on a local cluster.
+#ndmspc_room_watch_interval: "2"
+
+# Roll every idle room onto the skeleton image when the router starts. Off by default: a new
+# ndmspc_version then leaves existing rooms where they are, and a room moves only when it is upgraded
+# explicitly (the Update dialog, or room/upgrade). A room in use is left alone either way.
+#ndmspc_room_auto_update: false
+
+# How long the platform may keep one request open, in seconds. A room's WebSocket is ONE request, so
+# Knative's own 300s default would cut every session (and re-list its pages) every five minutes.
+#ndmspc_room_timeout_seconds: "3600"
+
+# The pod sizes a room can be created at, and the one it gets when nobody chooses — what the "Create
+# room" dialog offers, and what the room's Service asks the scheduler for. `requests` are what the
+# scheduler reserves per room; `limits` the ceiling it may reach. A size larger than the whole cluster
+# (the `xlarge` below) is how to see the `pending` / `no_capacity` waiting state on purpose: the room
+# is kept and comes up by itself once the capacity is free.
+#ndmspc_room_profiles:
+#  small:
+#    cpu_request: "250m"
+#    cpu_limit: "1"
+#    memory_request: "256Mi"
+#    memory_limit: "1Gi"
+#  medium:
+#    cpu_request: "500m"
+#    cpu_limit: "2"
+#    memory_request: "512Mi"
+#    memory_limit: "2Gi"
+#  large:
+#    cpu_request: "1"
+#    cpu_limit: "4"
+#    memory_request: "1Gi"
+#    memory_limit: "4Gi"
+#  xlarge:
+#    cpu_request: "8"
+#    cpu_limit: "10"
+#    memory_request: "4Gi"
+#    memory_limit: "8Gi"
+#ndmspc_room_profile_default: "small"
+
+# Knative's own autoscaler knobs: the room pod is scaled in on the stable window and then kept for the
+# grace period, so it is gone about 90s after its last request (the room's idle TTL is counted from
+# when its pod stops reporting). These are Knative's defaults; uncomment to change them.
+#knative_stable_window: "60s"
+#knative_scale_to_zero_grace_period: "30s"
+#knative_scale_to_zero_pod_retention_period: "0s"
+
+# --- Authentication (OIDC) -------------------------------------------------
+
+# The issuer the server verifies tokens against, on the entry and in every room — so both halves check
+# the same tokens. The audience must be what the provider really puts in the token's `aud` claim: CERN
+# SSO stamps the public Client ID of the client that obtained the token (never `azp`).
+#ndmspc_oidc_issuer: "https://auth.cern.ch/auth/realms/cern"
+#ndmspc_oidc_audience: "ndmspc-dev-direct-kind"
+
+# Optional: a CA bundle / a directory of hashed CA certificates, when the issuer's certificate is not
+# in the system trust store. `allow_insecure_http` is for local development only.
+#ndmspc_oidc_ca_file: ""
+#ndmspc_oidc_ca_path: ""
+#ndmspc_oidc_allow_insecure_http: false
+
+# Who may see every room in the router's view, as emails or user names (NDMSPC_ROOM_ADMINS).
+#ndmspc_room_admins: "martin.vala@cern.ch"
+
+# --- Who may enter (owners and guests) -------------------------------------
+
+# A comma-separated list of user names, emails or subjects, each matched case-insensitively against
+# whichever the authenticated caller is known by. Everyone on it is an OWNER (full access); a user NOT
+# on it is a GUEST. Empty (the default) makes everyone an owner.
+#ndmspc_allowed_users: "mvala"
+
+# What a non-listed user gets: "guest" (the default) admits them read-only — they may look at the rooms
+# and view one through its read-only link; "deny" refuses them outright.
+#ndmspc_allowed_users_mode: "guest"
+
+# What a refused (`deny`) user is shown.
+#ndmspc_access_denied_message: "Request access via email (martin.vala@cern.ch)"
+
+# --- The page's runtime settings (VITE_*) ----------------------------------
+
+# The server hands these to the page at runtime (as `window.__NDMSPC_ENV__`), so a deployment changes
+# them without rebuilding the page. Only public values: anyone who can load the page sees them.
+# `VITE_NDMSPC_BRAND` is the brand at the app bar's top-left, as inline markdown (`[label](url)`,
+# `**bold**`, `*italic*`, `` `code` ``); its own default is `[Ndmspc](https://ndmspc.gitlab.io/docs)`.
+#ndmspc_vite_env:
+#  VITE_NDMSPC_SERVICES: "rooms,room"
+#  VITE_NDMSPC_BRAND: "[Ndmspc](https://ndmspc.gitlab.io/docs)"
+#  VITE_NDMSPC_ROOM_VERSIONS: "10"
+#  VITE_GA_ID: "G-LK3BYJWBK8"
+#  VITE_CERN_OIDC_ISSUER: "{{ ndmspc_oidc_issuer }}"
+#  VITE_CERN_OIDC_CLIENT: "{{ ndmspc_oidc_audience }}"
+
+# --- A room's own limits ---------------------------------------------------
+
+# The largest single file a room's browser accepts, and the largest total its working directory may
+# reach. Human-readable sizes ("512Mi", "4Gi"); "0" disables a limit.
+#ndmspc_room_max_file_size: "1Gi"
+#ndmspc_room_max_storage: "4Gi"
+
+# Whether a room publishes the list of the actions it is running, so a viewer that did not start a job
+# sees the wait dialog naming it rather than only a "working" chip. On by default.
+#ndmspc_busy_broadcast: true
+
+# --- A real cluster (cern) -------------------------------------------------
+
+# The public hostname. MUST be set on a real cluster; kind/minikube derive theirs. Its DNS must point
+# at the istio ingress LoadBalancer.
+#ndmspc_domain: "ndmspc.cern.ch"
+
+# The host port kind/minikube forwards to the ingress nodePort (8009 -> 31080).
+#ndmspc_external_port: "8009"
+
+# The ACME account contact for the gateway certificate.
+#certmanager_email: "mvala@cern.ch"

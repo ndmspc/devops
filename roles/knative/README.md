@@ -195,7 +195,10 @@ image (kind wires `localhost:<port>` to the registry container itself).
   the knative-gateway with the current `istio_gateway_https` and the issuer
   already on the cluster, switches it with `-e prod=true`, and waits for the
   Certificate — no downloads, no reinstall, no DNS ask-loop. It also re-applies
-  the local-registry tag-resolution patch (`registry.yml`).
+  the local-registry tag-resolution patch (`registry.yml`), the revision-timeout
+  settings (`config_defaults.yml`: `max-revision-timeout-seconds` is the ceiling
+  a room's `timeoutSeconds` must fit under, so an apply that raises the room
+  timeout has to raise it too) and the scale-to-zero settings (`autoscaler.yml`).
 - `clean` — remove (incl. the knative gateway resources when `knative_ingress:
   istio`, before any istio uninstall)
 - `verify` — check components
