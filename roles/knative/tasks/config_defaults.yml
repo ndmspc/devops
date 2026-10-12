@@ -1,0 +1,29 @@
+---
+# Per-revision timeouts, in configmap/config-defaults.
+#
+# max-revision-timeout-seconds is the ceiling a workload's own timeoutSeconds must fit under: the
+# ndmspc role sets a room's timeoutSeconds to ndmspc_room_timeout_seconds (an hour by default), so if
+# this stays at Knative's 600s default the API server rejects the room/entry Service with
+# "expected 0 <= 3600 <= 600: spec.template.spec.timeoutSeconds".
+#
+# Included from install.yml (a full run) and from main.yml on the lightweight --tags apply path, so a
+# change to any of these lands on an apply without a reinstall. Both are dynamic includes, which is
+# why the tags are here, on the task itself: an included task is selected by the run tags on its own
+# account.
+- name: "Patch configmap/config-defaults revision timeouts"
+  ansible.builtin.command: >
+    {{ kubectl_binary }}
+    patch configmap/config-defaults
+    --namespace knative-serving
+    --type merge
+    --patch '{"data":{
+      "revision-timeout-seconds":"{{ knative_revision_timeout_seconds }}",
+      "max-revision-timeout-seconds":"{{ knative_max_revision_timeout_seconds }}",
+      "revision-idle-timeout-seconds":"{{ knative_revision_idle_timeout_seconds }}",
+      "revision-response-start-timeout-seconds":"{{ knative_revision_response_start_timeout_seconds }}"
+    }}'
+  changed_when: true
+  tags:
+    - install
+    - init
+    - apply

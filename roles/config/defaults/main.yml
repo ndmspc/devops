@@ -124,7 +124,7 @@ config_export_defaults:
   ndmspc_room_param: "room"
   ndmspc_room_prefix: "ndmspc-room-"
   ndmspc_room_idle_ttl: "24h"
-  ndmspc_room_watch_interval: "2s"
+  ndmspc_room_watch_interval: "0s"
   ndmspc_room_router_ws: true
   ndmspc_rooms_restore_enabled: false
   # "" is the role's own "unset" value - it means the backup committed next to the role - so

@@ -51,23 +51,12 @@
       changed_when: true
 
     - name: "Patch configmap/config-defaults revision timeouts"
-      # Per-revision timeouts live in config-defaults. Defaults keep the
-      # upstream values; override via knative_revision_timeout_seconds /
-      # knative_revision_idle_timeout_seconds / etc. For WebSocket support the
-      # idle timeout should stay 0 (infinite) and revision-timeout-seconds may
-      # need raising for long-lived connections.
-      ansible.builtin.command: >
-        {{ kubectl_binary }}
-        patch configmap/config-defaults
-        --namespace knative-serving
-        --type merge
-        --patch '{"data":{
-          "revision-timeout-seconds":"{{ knative_revision_timeout_seconds }}",
-          "max-revision-timeout-seconds":"{{ knative_max_revision_timeout_seconds }}",
-          "revision-idle-timeout-seconds":"{{ knative_revision_idle_timeout_seconds }}",
-          "revision-response-start-timeout-seconds":"{{ knative_revision_response_start_timeout_seconds }}"
-        }}'
-      changed_when: true
+      # In a file of its own because it is also applied on the lightweight
+      # --tags apply path (main.yml): a room's timeoutSeconds must fit under
+      # max-revision-timeout-seconds, so an apply that raises the room timeout
+      # without raising the ceiling is rejected by the Knative webhook.
+      ansible.builtin.include_tasks:
+        file: config_defaults.yml
       tags:
         - install
         - init

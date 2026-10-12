@@ -221,7 +221,7 @@ values**, so a change reaches an existing room only when it is re-created or upg
 | --- | --- | --- | --- |
 | `ndmspc_room_timeout_seconds` | `3600` | `timeoutSeconds` on the entry Service and in every room | a session must outlive an hour (bounded by `knative_max_revision_timeout_seconds`) |
 | `ndmspc_room_idle_ttl` | `24h` | `NDMSPC_ROOM_IDLE_TTL`: when an *unused* room is swept (in use = its pod runs, a WebSocket counts) | retire idle rooms sooner (e.g. `1m` while testing) |
-| `ndmspc_room_watch_interval` | `2s` | `NDMSPC_ROOM_WATCH_INTERVAL`: how often the rooms list is pushed to a watcher | a quieter or livelier rooms view (`0` = no pushes) |
+| `ndmspc_room_watch_interval` | `0s` | `NDMSPC_ROOM_WATCH_INTERVAL`: how often the rooms list is pushed to a watcher | off by default, so a deployment opts in (a tick reads the cluster once per distinct caller, and each watcher holds a router thread); set e.g. `5s` to serve pushes |
 | `ndmspc_rooms_restore_timeout` | `600` | how long a restore may take overall (each room it creates waits ~45s for its revision) | restoring many rooms in one go |
 | `ndmspc_room_max_connections` | `100` | not a timeout: concurrent requests one room pod accepts | a bigger room holds more members |
 
@@ -255,9 +255,11 @@ what the user sees:
 
 Changing one:
 
-- **Knative defaults**: edit `roles/knative/defaults/main.yml` (+ the README table) and re-apply with
-  the `install` tag — a plain `--tags apply` does not re-patch `config-defaults`. Existing rooms keep
-  the values their revision was stamped with.
+- **Knative defaults**: edit `roles/knative/defaults/main.yml` (+ the README table) and re-apply —
+  `--tags apply` re-patches `config-defaults` (`config_defaults.yml`) and `config-autoscaler`
+  (`autoscaler.yml`); the `install` tag does too. Raise `knative_max_revision_timeout_seconds`
+  together with `ndmspc_room_timeout_seconds`, or the Knative webhook rejects a room's
+  `timeoutSeconds`. Existing rooms keep the values their revision was stamped with.
 - **A room's shape**: edit `roles/ndmspc/defaults/main.yml` (or pass `-e`) and `--tags apply`, then
   re-create or upgrade the rooms — a room's revision, image and timeouts are pinned until it is rolled.
 - **Server / client**: the heartbeat is an image option (env/args); the client constants are compiled

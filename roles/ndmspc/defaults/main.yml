@@ -81,6 +81,17 @@ ndmspc_browser_max_curves: 10
 # rebuilding it. A room with no limit (no profile) has nothing to compare against and stays normal.
 ndmspc_memory_warning: "75"
 ndmspc_memory_critical: "90"
+# Ceilings on what a room's file browser may hold: the largest single file it accepts, and the
+# largest total its working directory may reach. The server enforces both (NDMSPC_ROOM_MAX_FILE_SIZE /
+# NDMSPC_ROOM_MAX_STORAGE) and reports them to the page, which refuses an upload that would not fit.
+# Human-readable sizes ("512Mi", "4Gi"); "0" disables a limit. These are server settings, not VITE_*
+# page settings, so they are read by the room itself.
+ndmspc_room_max_file_size: "1Gi"
+ndmspc_room_max_storage: "4Gi"
+# Whether a room publishes the list of the actions it is running (NDMSPC_BUSY_BROADCAST), so a viewer
+# that did not start a job sees the wait dialog naming it - what is running and since when - rather than
+# only a "working" chip. On by default; off costs nothing and leaves the chip.
+ndmspc_busy_broadcast: true
 # --- OIDC bearer authentication (the HTTP + WebSocket server) -----------------
 # When ndmspc_oidc_issuer is set, the server requires a bearer token on /api and on the
 # websocket, and verifies it against that issuer (discovery + JWKS at startup - a bad issuer
@@ -105,6 +116,17 @@ ndmspc_oidc_ca_file: ""
 ndmspc_oidc_ca_path: ""
 # Local development only: allow an http:// issuer.
 ndmspc_oidc_allow_insecure_http: false
+# Who may enter the deployment, after authentication: a comma-separated list of user names, emails or
+# subjects (each matched case-insensitively against whichever the authenticated caller is known by).
+# Everyone on it is an **owner** (full access); an empty list (the default) makes everyone an owner.
+# A user NOT on the list is a **guest** - read-only across the deployment, able to look at the rooms
+# and view one through its read-only link. Applied to the entry (or router) and to every room.
+ndmspc_allowed_users: ""
+ndmspc_access_denied_message: "Request access via email (martin.vala@cern.ch)"
+# What happens to an authenticated user who is NOT on the list: "guest" (the default) admits them
+# read-only; "deny" refuses them outright (the behaviour before this option existed), showing the
+# message above.
+ndmspc_allowed_users_mode: "guest"
 # Public domain exposed via the DomainMapping.
 #   - kind/minikube: sslip.io default for local clusters.
 #   - real clusters (cern): MUST be set by the user via
@@ -179,9 +201,10 @@ ndmspc_room_param: "room"
 ndmspc_room_idle_ttl: "24h"
 # How often the router pushes the rooms list to a watcher (NDMSPC_ROOM_WATCH_INTERVAL). A rooms view
 # opens the router's websocket and asks for the list over it; the router then pushes the list whenever
-# it changed for that watcher, which is what lets a view stop polling. 0 turns watching off (views fall
-# back on their own interval). Keep it short: this is what a view sees between its own refreshes.
-ndmspc_room_watch_interval: "2s"
+# it changed for that watcher. 0 turns watching off. Off by default, so a deployment opts in: a tick
+# reads the cluster once per distinct caller and each watcher holds a connection thread, so a deployment
+# that wants pushes sets it (e.g. 5s).
+ndmspc_room_watch_interval: "0s"
 # Roll every idle room onto the skeleton image when the router starts (NDMSPC_ROOM_AUTO_UPDATE).
 # Off by default: a new image tag (a new ndmspc_version) then leaves existing rooms where they are,
 # and a room moves only when it is upgraded explicitly - the room view's Update button, or room/upgrade
