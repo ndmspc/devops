@@ -245,7 +245,7 @@ what the user sees:
 | `LIVENESS_MS` | `30s` | server silence after which the socket is taken for lost (server heartbeats are 10s) |
 | `CONNECTED_GRACE_MS` | `2.5s` | how long an anonymous `welcome` may take before the server is taken for auth-enabled |
 | `DEFAULT_AUTH_TIMEOUT_MS` | `10s` | the `authenticate` reply |
-| `DEFAULT_REQUEST_TIMEOUT_MS` | `5min` | an action's reply (per request, or the room's `timeoutMs` prop) |
+| `DEFAULT_REQUEST_TIMEOUT_MS` | `1h` | an action's reply (per request, or the room's `timeoutMs` prop); an action may declare its own, `0` meaning no limit, and Cancel ends the wait |
 | reconnect delay | `1s` → `30s` | between attempts after a lost socket (doubles, resets on open) |
 | `OVERLAY_DELAY_MS` | `300ms` | before the blocking "please wait" overlay appears |
 | room-list poll (`DEFAULT_REFRESH_SECONDS`) | `5s` | fallback refresh when the router's watch socket is not carrying the list |
