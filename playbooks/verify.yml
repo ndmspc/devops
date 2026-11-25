@@ -40,6 +40,10 @@
     ndmspc_verify_job_timeout: 120
     ndmspc_verify_room_timeout: 180
     ndmspc_verify_http_timeout: 60
+    # Whether a room the cluster cannot place is a failure. Off by default: a room opened while the
+    # cluster is full is reported (state=pending, code=no_capacity, with the scheduler's message)
+    # rather than failing the run. Set true on a deployment where a room must actually come up.
+    ndmspc_verify_rooms_require_ready: false
     # The entry authenticates its /api calls when OIDC is configured (see
     # roles/ndmspc/README.md, "Sign-in (OIDC)"), so the room checks below need a bearer token
     # from the same issuer. Give the token itself, or a file holding it - CERN's own way to get
@@ -162,10 +166,20 @@
               - ndmspc_verify_lifecycle_open.status | default(0) | int == 200
               - (ndmspc_verify_lifecycle_open.content | default('')) is search('"result":"success"')
               - (ndmspc_verify_lifecycle_open.content | default('')) is search('ndmspc-room-')
+              # A room the cluster has no room for answers success with state=pending (the Service is
+              # kept and comes up on its own). That is the corner case this asserts against: pass
+              # -e ndmspc_verify_rooms_require_ready=true where a room must actually serve.
+              - not (ndmspc_verify_rooms_require_ready | default(false) | bool) or
+                (ndmspc_verify_lifecycle_open.content | default('')) is not search('"state":"pending"')
+              - not (ndmspc_verify_rooms_require_ready | default(false) | bool) or
+                (ndmspc_verify_lifecycle_open.content | default('')) is not search('"code":"no_capacity"')
             fail_msg: >-
               creating room '{{ ndmspc_verify_lifecycle_room }}' failed (status
               {{ ndmspc_verify_lifecycle_open.status | default('?') }}):
-              {{ ndmspc_verify_lifecycle_open.content | default('') | truncate(400) }}
+              {{ ndmspc_verify_lifecycle_open.content | default('') | truncate(600) }}.
+              If the answer names "state":"pending"/"no_capacity", the cluster had no room to place the
+              room's pod: free capacity, choose a smaller size (ndmspc_room_profiles), or pass
+              -e ndmspc_verify_rooms_require_ready=false to report the wait instead of failing.
             success_msg: "room '{{ ndmspc_verify_lifecycle_room }}' was created through the router"
 
         - name: "Room lifecycle check skipped"

@@ -36,7 +36,6 @@ config_export_keys:
   # image instead of recording the pin.
   - ndmspc_version
   - ndmspc_log_level
-  - ndmspc_vite_api_servers
   - ndmspc_domain
   - ndmspc_external_port
   - ndmspc_min_scale
@@ -49,6 +48,14 @@ config_export_keys:
   - ndmspc_room_profiles
   - ndmspc_room_profile_default
   - ndmspc_room_router_enabled
+  - ndmspc_room_stats_enabled
+  - ndmspc_room_stats_pvc_enabled
+  - ndmspc_room_stats_pvc
+  - ndmspc_room_stats_size
+  - ndmspc_room_stats_storage_class
+  - ndmspc_room_stats_dir
+  - ndmspc_room_stats_retention_days
+  - ndmspc_room_stats_public
   - ndmspc_room_param
   - ndmspc_room_prefix
   - ndmspc_room_idle_ttl
@@ -95,7 +102,6 @@ config_export_defaults:
   certmanager_email: ""
   ndmspc_version: ""
   ndmspc_log_level: "DEBUG"
-  ndmspc_vite_api_servers: "Prod|{{ ndmspc_external_url }}/api,Devel|http://localhost:8080/api"
   ndmspc_external_port: "8009"
   ndmspc_min_scale: "1"
   ndmspc_max_scale: "10"
@@ -126,6 +132,16 @@ config_export_defaults:
   ndmspc_room_idle_ttl: "24h"
   ndmspc_room_watch_interval: "0s"
   ndmspc_room_router_ws: true
+  # The usage-history volume: only a cluster that names a class (CERN: cinder-<type>-delete) or
+  # changes a size/default exports anything here.
+  ndmspc_room_stats_enabled: true
+  ndmspc_room_stats_pvc_enabled: true
+  ndmspc_room_stats_pvc: "ndmspc-router-stats"
+  ndmspc_room_stats_size: "1Gi"
+  ndmspc_room_stats_storage_class: ""
+  ndmspc_room_stats_dir: "/var/lib/ndmspc/stats"
+  ndmspc_room_stats_retention_days: 90
+  ndmspc_room_stats_public: true
   ndmspc_rooms_restore_enabled: false
   # "" is the role's own "unset" value - it means the backup committed next to the role - so
   # a file left to the role is not exported and any path passed with -e is.

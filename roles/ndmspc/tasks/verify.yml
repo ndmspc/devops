@@ -73,6 +73,117 @@
         - ndmspc_room_router_enabled | bool
         - ndmspc_room_router_verify_result.rc != 0
 
+    - name: "Report ndmspc rooms waiting for cluster resources"
+      # Every room Service carries the router's own label. A room the cluster cannot place is Ready=False
+      # with the scheduler's message in the condition: this reads it, so a full cluster is visible here
+      # rather than only in the router's API (and a room nobody has opened yet is simply absent).
+      ansible.builtin.shell: |
+        set -u
+        {{ kubectl_binary }} get service.serving.knative.dev -l ndmspc.io/room -n default \
+          -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\t"}{.status.conditions[?(@.type=="Ready")].message}{"\n"}{end}' \
+          2>/dev/null || true
+      register: ndmspc_rooms_ready
+      changed_when: false
+      failed_when: false
+      when: ndmspc_room_router_enabled | bool
+
+    - name: "Print ndmspc rooms the cluster could not place"
+      ansible.builtin.debug:
+        msg: >-
+          {{ ndmspc_rooms_ready.stdout_lines | default([])
+             | select('search', '\tFalse\t')
+             | list }}
+      when:
+        - ndmspc_room_router_enabled | bool
+        - (ndmspc_rooms_ready.stdout_lines | default([]) | select('search', '\tFalse\t') | list | length) > 0
+
+    - name: "Fail when a room the cluster cannot place exists"
+      ansible.builtin.fail:
+        msg: >-
+          {{ (ndmspc_rooms_ready.stdout_lines | default([]) | select('search', '\tFalse\t') | list | length) }}
+          room(s) are not Ready, and the cluster could not place their pods:
+          {{ ndmspc_rooms_ready.stdout_lines | default([]) | select('search', '\tFalse\t') | list | join('; ') }}.
+          Free capacity, lower the room profile (ndmspc_room_profiles), or close the room; the router keeps
+          a waiting room's Service until it can place the pod (see ndmspc_room_pending_ttl).
+      when:
+        - ndmspc_room_router_enabled | bool
+        - ndmspc_verify_rooms_require_ready | default(false) | bool
+        - (ndmspc_rooms_ready.stdout_lines | default([]) | select('search', '\tFalse\t') | list | length) > 0
+
+    - name: "Check ndmspc room stats volume"
+      # The claim is ReadWriteOnce and named to a class on a cluster without a default one. With
+      # volumeBindingMode WaitForFirstConsumer it only binds once the router pod is scheduled, so give
+      # it a short poll rather than failing on the first look.
+      ansible.builtin.shell: |
+        set -u
+        name={{ ndmspc_room_stats_pvc }}
+        class={{ ndmspc_room_stats_storage_class | default('') }}
+        want_pv=""
+        i=0
+        while [ "$i" -lt 20 ]; do
+          phase=$({{ kubectl_binary }} get pvc "$name" -n default -o jsonpath='{.status.phase}' 2>/dev/null || true)
+          want_pv=$({{ kubectl_binary }} get pvc "$name" -n default -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)
+          if [ "$phase" = "Bound" ]; then
+            break
+          fi
+          i=$((i + 1))
+          sleep 3
+        done
+        if [ "$phase" != "Bound" ]; then
+          echo "pvc $name is '${phase:-missing}', not Bound after $((i * 3))s" >&2
+          exit 1
+        fi
+        got_class=$({{ kubectl_binary }} get pvc "$name" -n default -o jsonpath='{.spec.storageClassName}' 2>/dev/null || true)
+        if [ -n "$class" ] && [ "$got_class" != "$class" ]; then
+          echo "pvc $name is on '${got_class:-the cluster default}', expected $class" >&2
+          exit 1
+        fi
+        modes=$({{ kubectl_binary }} get pvc "$name" -n default -o jsonpath='{.status.accessModes[*]}' 2>/dev/null || true)
+        driver=$({{ kubectl_binary }} get pv "$want_pv" -o jsonpath='{.spec.csi.driver}' 2>/dev/null || true)
+        capacity=$({{ kubectl_binary }} get pvc "$name" -n default -o jsonpath='{.status.capacity.storage}' 2>/dev/null || true)
+        echo "ndmspc room stats volume $name: Bound to ${want_pv:-?} (${capacity:-?}, ${modes:-?}) on ${got_class:-the cluster default}${driver:+, provisioned by $driver}"
+      register: ndmspc_room_stats_verify_result
+      changed_when: false
+      failed_when: false
+      when:
+        - ndmspc_room_router_enabled | bool
+        - ndmspc_room_stats_enabled | bool
+        - ndmspc_room_stats_pvc_enabled | bool
+
+    - name: "Fail when the ndmspc room stats volume is not bound"
+      ansible.builtin.fail:
+        msg: >-
+          Usage statistics are enabled but the PVC {{ ndmspc_room_stats_pvc }} is not usable
+          ({{ ndmspc_room_stats_verify_result.stdout }}
+          {{ ndmspc_room_stats_verify_result.stderr }}). Inspect it with
+          'kubectl get pvc -n default', 'kubectl describe pvc {{ ndmspc_room_stats_pvc }} -n default'
+          and 'kubectl get events -n default --sort-by=.lastTimestamp'. On a cluster without a default
+          StorageClass the class has to exist ({{ ndmspc_room_stats_storage_class | default('none set') }})
+          and the OpenStack project needs volume quota for it.
+      when:
+        - ndmspc_room_router_enabled | bool
+        - ndmspc_room_stats_enabled | bool
+        - ndmspc_room_stats_verify_result.rc != 0
+
+    - name: "Print the ndmspc room stats volume"
+      ansible.builtin.debug:
+        msg: "{{ ndmspc_room_stats_verify_result.stdout }}"
+      when:
+        - ndmspc_room_router_enabled | bool
+        - ndmspc_room_stats_enabled | bool
+        - ndmspc_room_stats_pvc_enabled | bool
+        - ndmspc_room_stats_verify_result.rc == 0
+
+    - name: "Print ndmspc usage statistics endpoint"
+      ansible.builtin.debug:
+        msg: >-
+          ndmspc usage: {{ ndmspc_external_url }}/api/ndmspc/stats/summary?range=24h
+          (aggregate totals{{ ' - public' if ndmspc_room_stats_public | bool else ', authenticated' }};
+          per-user detail and CSV export need an entry in ndmspc_room_admins)
+      when:
+        - ndmspc_room_router_enabled | bool
+        - ndmspc_room_stats_enabled | bool
+
     - name: "Print ndmspc service url"
       ansible.builtin.debug:
         msg: "ndmspc is available at {{ ndmspc_external_url }}"

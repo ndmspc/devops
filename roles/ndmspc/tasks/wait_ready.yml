@@ -1,0 +1,160 @@
+---
+# Wait until every deployed Knative Service is Ready, then fail if one never gets there.
+#
+# The stats volume is ReadWriteOnce and block-backed (Cinder, like every other block storage): a block
+# volume attaches to a node, not to a pod, so while the pod of the revision being replaced is still
+# running on its node, a new revision whose pod lands on another node cannot attach it. That pod sits
+# on a Multi-Attach error and never becomes Ready - and Knative keeps the old revision serving because
+# the new one is not Ready, so the two wait on each other.
+#
+# Knative stops waiting after config-deployment's progress-deadline (600s) and marks the new revision
+# RevisionFailed for good: freeing the volume afterwards does not revive it, and deleting the revision
+# that is serving then leaves the entry point with nothing to route to. So the conflict is watched for
+# while waiting - it shows up within seconds of the pod being scheduled - and handled well inside that
+# deadline. Handing the volume over costs a short outage (one RWO volume cannot serve two revisions on
+# two nodes), which is cheaper than a revision that never comes up.
+- name: "Wait for ndmspc services to be ready"
+  # Quiet poll (a shell loop instead of until/retries to avoid FAILED - RETRYING spam while the
+  # revisions roll out).
+  ansible.builtin.shell: |
+    set -u
+
+    all_ready() {
+    {% for svc in ndmspc_services %}
+      if [ "$({{ kubectl_binary }} get service.serving.knative.dev {{ svc }} -n default -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" != "True" ]; then
+        return 1
+      fi
+    {% endfor %}
+      return 0
+    }
+
+    wait_ready() {
+      retries="$1"
+      delay="$2"
+      i=0
+      while [ "$i" -lt "$retries" ]; do
+        if all_ready; then
+          return 0
+        fi
+        i=$((i + 1))
+        sleep "$delay"
+      done
+      return 1
+    }
+    {% if ndmspc_room_router_enabled | bool and ndmspc_room_stats_enabled | bool and ndmspc_room_stats_pvc_enabled | bool %}
+    service={{ ndmspc_entry_service_name }}
+    namespace=default
+
+    newest_revision() {
+      {{ kubectl_binary }} get service.serving.knative.dev "$service" -n "$namespace" \
+        -o jsonpath='{.status.latestCreatedRevisionName}' 2>/dev/null
+    }
+
+    # Knative gave up on the revision its progress-deadline ran out on. The condition names that
+    # revision, and the name is read rather than the reason alone: a service that failed an earlier
+    # rollout keeps reporting RevisionFailed until a later one succeeds, so the name says whether the
+    # failure is about the revision at hand.
+    config_failed_revision() {
+      {{ kubectl_binary }} get service.serving.knative.dev "$service" -n "$namespace" \
+        -o jsonpath='{range .status.conditions[?(@.type=="ConfigurationsReady")]}{.reason} {.message}{"\n"}{end}' 2>/dev/null \
+        | awk '/^RevisionFailed/ { print }' \
+        | sed -n 's/.*Revision "\([^"]*\)" failed.*/\1/p'
+    }
+
+    # The node the stats volume is attached to right now, empty when it is attached to none.
+    attached_node() {
+      pv=$({{ kubectl_binary }} get pvc {{ ndmspc_room_stats_pvc }} -n "$namespace" \
+        -o jsonpath='{.spec.volumeName}' 2>/dev/null)
+      [ -n "$pv" ] || return 0
+      {{ kubectl_binary }} get volumeattachment \
+        -o custom-columns='PV:.spec.source.persistentVolumeName,NODE:.spec.nodeName' --no-headers 2>/dev/null \
+        | awk -v pv="$pv" '$1 == pv { print $2; exit }'
+    }
+
+    # The revisions whose pods sit on that node - the ones keeping the volume attached, and so the ones
+    # to delete to hand it over. A revision with no pod, or on the node holding the volume, is not a
+    # holder.
+    holding_revisions() {
+      node="$1"
+      newest="$2"
+      [ -n "$node" ] || return 0
+      {{ kubectl_binary }} get pods -n "$namespace" -l serving.knative.dev/service="$service" \
+        -o jsonpath='{range .items[*]}{.metadata.labels.serving\.knative\.dev/revision}{" "}{.spec.nodeName}{"\n"}{end}' 2>/dev/null \
+        | awk -v node="$node" -v newest="$newest" '$2 == node && $1 != "" && $1 != newest { print $1 }' \
+        | sort -u
+    }
+
+    # Whether the volume is what is blocking the newest revision: it is attached to one node while that
+    # revision has a pod on another. Read from the live attachment rather than from the events: a
+    # FailedAttachVolume outlives a pod that then attached and recovered, and one left over from an
+    # earlier rollout would otherwise be acted on. Nothing attached yet, or a pod not yet scheduled,
+    # is not a conflict: the new pod can still take the volume.
+    volume_blocking() {
+      revision="$1"
+      pod_node=$({{ kubectl_binary }} get pods -n "$namespace" \
+        -l serving.knative.dev/revision="$revision" -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null)
+      [ -n "$pod_node" ] || return 1
+      node=$(attached_node)
+      [ -n "$node" ] || return 1
+      [ "$node" != "$pod_node" ]
+    }
+    {% endif %}
+
+    # 60 x 5s: a normal rollout is a pod start plus the image pull, and a volume conflict shows up
+    # within seconds of the pod being scheduled, so there is no reason to sit through the whole
+    # progress-deadline before looking for it.
+    i=0
+    while [ "$i" -lt 60 ]; do
+      if all_ready; then
+        echo "ndmspc services are ready"
+        exit 0
+      fi
+    {% if ndmspc_room_router_enabled | bool and ndmspc_room_stats_enabled | bool and ndmspc_room_stats_pvc_enabled | bool %}
+      newest=$(newest_revision)
+      if [ -n "$newest" ] && volume_blocking "$newest"; then
+        if [ "$(config_failed_revision)" = "$newest" ]; then
+          # Knative already gave up on this revision while the volume was held elsewhere. Freeing the
+          # volume now cannot revive it, and deleting the revision that is serving would only take the
+          # entry point down with nothing to replace it - so stop and let the failure name the
+          # recovery.
+          echo "revision $newest of $service is already RevisionFailed; leaving the revision that is serving alone" >&2
+          exit 1
+        fi
+        holders=$(holding_revisions "$(attached_node)" "$newest")
+        echo "stats volume {{ ndmspc_room_stats_pvc }} (ReadWriteOnce) is attached to a node the newest revision $newest is not on; deleting the revisions holding it: ${holders:-none}" >&2
+        for revision in $holders; do
+          {{ kubectl_binary }} delete revision "$revision" -n "$namespace" >/dev/null 2>&1 || true
+        done
+        # The volume detaches as those pods go; the new revision, already scheduled, attaches it and
+        # comes up.
+        if wait_ready 36 5; then
+          echo "ndmspc services are ready after handing the stats volume over"
+          exit 0
+        fi
+        echo "ndmspc services still not ready after handing the stats volume over" >&2
+        exit 1
+      fi
+    {% endif %}
+      i=$((i + 1))
+      sleep 5
+    done
+    echo "ndmspc services not ready after the wait" >&2
+    exit 1
+  register: ndmspc_ready_result
+  changed_when: false
+  failed_when: false
+
+- name: "Fail when an ndmspc service did not become ready"
+  ansible.builtin.fail:
+    msg: >-
+      ndmspc services ({{ ndmspc_services | join(', ') }}) did not become Ready after the wait.
+      Inspect with 'kubectl describe service.serving.knative.dev <name> -n default' and
+      'kubectl get revisions -n default'
+      {%- if ndmspc_room_router_enabled | bool and ndmspc_room_stats_enabled | bool and ndmspc_room_stats_pvc_enabled | bool %};
+      the stats volume {{ ndmspc_room_stats_pvc }} is ReadWriteOnce, so a pod still holding it keeps
+      the new revision from attaching it (look for Multi-Attach on the pending pod, and describe the
+      claim). If the newest revision is already RevisionFailed then Knative gave up on it while the
+      volume was held elsewhere and freeing the volume cannot revive it: delete that revision and the
+      one still serving ('kubectl delete revision <newest> <serving> -n default'){%- endif %}, fix and
+      re-run.
+  when: ndmspc_ready_result.rc != 0

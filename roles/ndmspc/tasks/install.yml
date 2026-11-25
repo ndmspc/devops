@@ -27,11 +27,28 @@
         - ndmspc_room_router_enabled | bool
         - (knative_ingress | default('kourier')) != 'istio'
 
+    - name: "Enable the Knative features the stats volume needs"
+      ansible.builtin.include_tasks:
+        file: knative_stats_features.yml
+      when:
+        - ndmspc_room_router_enabled | bool
+        - ndmspc_room_stats_enabled | bool
+
     - name: "Ensure {{ ndmspc_cluster_dir }} exists"
       ansible.builtin.file:
         path: "{{ ndmspc_cluster_dir }}"
         state: directory
         mode: "0755"
+
+    - name: "Prepare the usage statistics volume"
+      # Validates the StorageClass and applies the claim before the entry Service mounts it. Rendered
+      # on its own so --tags clean leaves the history on the volume.
+      ansible.builtin.include_tasks:
+        file: stats_storage.yml
+      when:
+        - ndmspc_room_router_enabled | bool
+        - ndmspc_room_stats_enabled | bool
+        - ndmspc_room_stats_pvc_enabled | bool
 
     - name: "Render ndmspc room router RBAC manifest"
       # Applied before the entry Service so its ServiceAccount exists first.
@@ -81,44 +98,11 @@
       register: ndmspc_apply_result
       changed_when: true
 
-    - name: "Wait for ndmspc services to be ready"
-      # Quiet poll of every deployed Knative Service Ready condition (a shell
-      # loop instead of until/retries to avoid FAILED - RETRYING spam while
-      # the revisions roll out).
-      ansible.builtin.shell: |
-        set -u
-        retries=60
-        delay=5
-        i=0
-        while [ "$i" -lt "$retries" ]; do
-          missing=""
-        {% for svc in ndmspc_services %}
-          state=$({{ kubectl_binary }} get service.serving.knative.dev {{ svc }} -n default -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
-          if [ "$state" != "True" ]; then
-            missing="$missing {{ svc }}"
-          fi
-        {% endfor %}
-          if [ -z "$missing" ]; then
-            echo "ndmspc services are ready"
-            exit 0
-          fi
-          i=$((i + 1))
-          sleep "$delay"
-        done
-        echo "ndmspc services not ready after $((retries * delay))s: $missing" >&2
-        exit 1
-      register: ndmspc_ready_result
-      changed_when: false
-      failed_when: false
-
-    - name: "Fail when an ndmspc service did not become ready"
-      ansible.builtin.fail:
-        msg: >
-          ndmspc services ({{ ndmspc_services | join(', ') }}) did not become
-          Ready after the install. Inspect with
-          'kubectl describe service.serving.knative.dev <name> -n default' and
-          'kubectl get revisions -n default', fix and re-run.
-      when: ndmspc_ready_result.rc != 0
+    - name: "Wait for the ndmspc services to be ready"
+      # Handles the ReadWriteOnce stats volume: a new revision cannot attach it until the revision it
+      # replaces is gone, so this frees it and polls again instead of timing out.
+      ansible.builtin.include_tasks:
+        file: wait_ready.yml
 
     - name: "Print ndmspc external URL"
       ansible.builtin.debug:

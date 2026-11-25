@@ -49,12 +49,13 @@
 # The ndmspc release to run: the room image and the Slurm worker image both follow it (the CI publishes
 # both from the same git tag). Bump this to move the deployment to another release. A local build sets
 # it to the tag `scripts/local-image.sh` pushed instead.
-#ndmspc_version: "v1.4.0-rc37"
+#ndmspc_version: "v1.4.0"
 
 # The image tags a room may be rolled onto (the room view's Update dialog). `scripts/local-image.sh`
 # tags a local build `local-<timestamp>` and `local`; a deployment on released images lists its release
-# tags here instead. The deployment's own tag is always offered on top of these.
-#ndmspc_room_image_tags: ["local"]
+# tags here instead. This list is the whole version history: the current tag is offered first and the
+# router adds nothing from Knative revisions, so an older tag is a revert target only when listed here.
+#ndmspc_room_image_tags: ["v1.4.0"]
 
 # --- The room router -------------------------------------------------------
 
@@ -170,6 +171,18 @@
 # Whether a room publishes the list of the actions it is running, so a viewer that did not start a job
 # sees the wait dialog naming it rather than only a "working" chip. On by default.
 #ndmspc_busy_broadcast: true
+
+# --- Usage history volume ---------------------------------------------------
+
+# The room router's usage statistics are append-only CSV files on a PVC (ReadWriteOnce, one router
+# replica, so one writer). A cluster with a default StorageClass needs nothing here; one without
+# (cern) names a class - Cinder block storage is provisioned by cinder.csi.openstack.org and offered
+# as cinder-<volume type> (Retain) / cinder-<volume type>-delete (Delete), and the type needs quota.
+# The size can be raised in place later (allowVolumeExpansion), never lowered. The claim is left
+# alone by --tags clean, so the history survives a clean+install; delete it to drop the history.
+#ndmspc_room_stats_pvc_enabled: "true"
+#ndmspc_room_stats_storage_class: "cinder-standard-delete"
+#ndmspc_room_stats_size: "1Gi"
 
 # --- A real cluster (cern) -------------------------------------------------
 
