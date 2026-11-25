@@ -1,0 +1,137 @@
+---
+# The router's usage history lives on a PVC (see "Usage statistics" in the role README). A cluster
+# without a default StorageClass - CERN, for instance - needs the class named, and a wrong name leaves
+# the claim Pending forever with the router revision waiting on it, so resolve it before applying.
+#
+# The two lookups register different variables on purpose: a skipped task still defines its register
+# (as a stub without rc/stdout), so one shared name would overwrite the result of the lookup that ran.
+- name: "Look up the configured stats StorageClass"
+  ansible.builtin.command: >
+    {{ kubectl_binary }} get storageclass {{ ndmspc_room_stats_storage_class }}
+    -o jsonpath='{.metadata.name} provisioner={.provisioner} reclaimPolicy={.reclaimPolicy} bindingMode={.volumeBindingMode} allowVolumeExpansion={.allowVolumeExpansion}'
+  register: ndmspc_room_stats_named_class_result
+  changed_when: false
+  failed_when: false
+  when: ndmspc_room_stats_storage_class | default('') | length > 0
+
+- name: "Look up the cluster default StorageClass"
+  ansible.builtin.command: >
+    {{ kubectl_binary }} get storageclass
+    -o jsonpath='{range .items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")]}{.metadata.name} provisioner={.provisioner} reclaimPolicy={.reclaimPolicy} bindingMode={.volumeBindingMode} allowVolumeExpansion={.allowVolumeExpansion}{"\n"}{end}'
+  register: ndmspc_room_stats_default_class_result
+  changed_when: false
+  failed_when: false
+  when: ndmspc_room_stats_storage_class | default('') | length == 0
+
+- name: "Fail when the stats StorageClass does not exist"
+  ansible.builtin.fail:
+    msg: >-
+      Usage statistics live on the PVC {{ ndmspc_room_stats_pvc }}, but the StorageClass
+      '{{ ndmspc_room_stats_storage_class }}' (ndmspc_room_stats_storage_class) could not be read
+      from the cluster ({{ ndmspc_room_stats_named_class_result.stderr | default('')
+      | trim or 'kubectl returned no output' }}), so the claim would stay Pending and the router
+      revision would wait on it forever. Block storage is provisioned by cinder.csi.openstack.org and
+      offered as cinder-<volume type> (Retain) and cinder-<volume type>-delete (Delete) - see
+      https://kubernetes.docs.cern.ch/docs/storage/block/ . Run
+      '{{ kubectl_binary }} get storageclass' and point ndmspc_room_stats_storage_class at one of
+      them, or set ndmspc_room_stats_pvc_enabled=false to keep the history in an emptyDir.
+  when:
+    - ndmspc_room_stats_storage_class | default('') | length > 0
+    - ndmspc_room_stats_named_class_result.rc | default(1) != 0
+
+- name: "Fail when the stats volume has no StorageClass to bind to"
+  ansible.builtin.fail:
+    msg: >-
+      Usage statistics live on the PVC {{ ndmspc_room_stats_pvc }} and
+      ndmspc_room_stats_storage_class is empty, but this cluster has no default StorageClass
+      ({{ ndmspc_room_stats_default_class_result.stderr | default('')
+      | trim or 'kubectl listed none' }}), so the claim would stay Pending and the router revision
+      would wait on it forever. Name one (CERN: a cinder-<volume type>-delete class, see
+      https://kubernetes.docs.cern.ch/docs/storage/block/), or set
+      ndmspc_room_stats_pvc_enabled=false to keep the history in an emptyDir for the pod's lifetime.
+  when:
+    - ndmspc_room_stats_storage_class | default('') | length == 0
+    - ndmspc_room_stats_default_class_result.stdout | default('') | trim | length == 0
+
+- name: "Set the stats StorageClass facts"
+  ansible.builtin.set_fact:
+    ndmspc_room_stats_class_info: >-
+      {{ (ndmspc_room_stats_named_class_result.stdout
+          if ndmspc_room_stats_storage_class | default('') | length > 0
+          else ndmspc_room_stats_default_class_result.stdout) | trim }}
+
+- name: "Report the stats StorageClass"
+  # One line with the real values from the cluster: what will provision the volume, whether the claim
+  # is bound on creation (Immediate) or only once the router pod is scheduled (WaitForFirstConsumer),
+  # and whether the size can be grown in place later.
+  ansible.builtin.debug:
+    msg: "ndmspc stats volume: {{ ndmspc_room_stats_class_info }}"
+
+- name: "Set the stats StorageClass name"
+  ansible.builtin.set_fact:
+    ndmspc_room_stats_class_name: "{{ ndmspc_room_stats_class_info.split(' ')[0] }}"
+
+- name: "Check how the stats StorageClass binds"
+  ansible.builtin.command: >
+    {{ kubectl_binary }} get storageclass {{ ndmspc_room_stats_class_name }}
+    -o jsonpath='{.volumeBindingMode}'
+  register: ndmspc_room_stats_binding_result
+  changed_when: false
+  failed_when: false
+
+- name: "Render the ndmspc room stats volume manifest"
+  ansible.builtin.template:
+    src: ndmspc-stats-pvc.yaml.j2
+    dest: "{{ ndmspc_room_stats_pvc_manifest_path }}"
+    mode: "0644"
+
+- name: "Apply the ndmspc room stats volume manifest"
+  # Applied before the entry Service, so the claim exists by the time a revision mounts it (with
+  # WaitForFirstConsumer it only binds once that revision's pod is scheduled, which is expected).
+  ansible.builtin.command: >
+    {{ kubectl_binary }} apply -f {{ ndmspc_room_stats_pvc_manifest_path }}
+  register: ndmspc_room_stats_pvc_apply_result
+  changed_when: true
+
+- name: "Wait for the stats volume to bind"
+  # A class that binds on creation (Immediate) provisions the volume right away, so a claim still
+  # Pending means the provisioner refused it - quota, ACL, an unavailable volume type. Fail here with
+  # its reason, before the entry Service is applied, instead of rolling a revision that can only wait
+  # for a volume that is never coming. WaitForFirstConsumer classes bind when the router pod
+  # schedules, so those are only reported.
+  ansible.builtin.shell: |
+    set -u
+    name={{ ndmspc_room_stats_pvc }}
+    mode={{ ndmspc_room_stats_binding_result.stdout | default('WaitForFirstConsumer', true) }}
+    if [ "$mode" != "Immediate" ]; then
+      echo "ndmspc stats volume $name stays Pending until the router pod schedules ($mode)"
+      exit 0
+    fi
+    i=0
+    while [ "$i" -lt 60 ]; do
+      phase=$({{ kubectl_binary }} get pvc "$name" -n default -o jsonpath='{.status.phase}' 2>/dev/null || true)
+      if [ "$phase" = "Bound" ]; then
+        echo "ndmspc stats volume $name is Bound"
+        exit 0
+      fi
+      i=$((i + 1))
+      sleep 3
+    done
+    echo "ndmspc stats volume $name is '${phase:-missing}' after $((i * 3))s:" >&2
+    {{ kubectl_binary }} describe pvc "$name" -n default 2>/dev/null | sed -n '/^Events:/,$p' | tail -4 >&2
+    exit 1
+  register: ndmspc_room_stats_bind_result
+  changed_when: false
+  failed_when: false
+
+- name: "Fail when the stats volume cannot be provisioned"
+  ansible.builtin.fail:
+    msg: >-
+      The statistics claim {{ ndmspc_room_stats_pvc }} did not bind on StorageClass
+      {{ ndmspc_room_stats_class_name }} ({{ ndmspc_room_stats_bind_result.stderr | default('')
+      | trim or 'no message from the provisioner' }}). The provisioner's own reason is in the claim's
+      events: 'kubectl describe pvc {{ ndmspc_room_stats_pvc }} -n default'. On CERN block storage the
+      usual cause is the OpenStack project's volume quota (gigabytes), which has to be raised before a
+      claim can be provisioned - check 'openstack quota show' / 'openstack volume quota show'. Nothing
+      was rolled: re-run the same apply once it is fixed.
+  when: ndmspc_room_stats_bind_result.rc != 0

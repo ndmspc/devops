@@ -45,6 +45,13 @@ spec:
 {% if ndmspc_room_router_enabled | bool %}
       serviceAccountName: {{ ndmspc_room_router_service_account }}
 {% endif %}
+{% if ndmspc_room_router_enabled | bool and ndmspc_room_stats_enabled | bool %}
+      # The stats volume is written by uid 1000 (the container's user). Knative's own validation only
+      # accepts fsGroup/runAsUser/runAsGroup here, so fsGroupChangePolicy cannot be set - kubelet
+      # chowns the mount when it is set up, which is cheap for a directory of daily CSV files.
+      securityContext:
+        fsGroup: 1000
+{% endif %}
       containerConcurrency: {{ ndmspc_container_concurrency }}
       # A room's websocket is one request, and the platform cuts a request at this many seconds
       # (see ndmspc_room_timeout_seconds): long enough that a session is not interrupted in use.
@@ -69,6 +76,8 @@ spec:
               value: "{{ ndmspc_room_max_file_size }}"
             - name: NDMSPC_ROOM_MAX_STORAGE
               value: "{{ ndmspc_room_max_storage }}"
+            - name: NDMSPC_FILE_URL
+              value: "{{ ndmspc_file_url | bool | lower }}"
             - name: NDMSPC_BUSY_BROADCAST
               value: "{{ ndmspc_busy_broadcast | bool | lower }}"
             - name: VITE_NDMSPC_MEMORY_WARNING
@@ -123,6 +132,24 @@ spec:
               value: {{ ndmspc_room_skeleton_name }}
             - name: NDMSPC_ROOM_IDLE_TTL
               value: "{{ ndmspc_room_idle_ttl }}"
+            # How long a blocking room/open waits, and how many creations (or rooms waiting for
+            # resources) may run at once. A room still unschedulable when the wait runs out stays
+            # pending rather than being deleted (see the role defaults).
+            - name: NDMSPC_ROOM_READY_TIMEOUT
+              value: "{{ ndmspc_room_ready_timeout }}"
+            - name: NDMSPC_ROOM_MAX_PREPARING
+              value: "{{ ndmspc_room_max_preparing }}"
+            # How long a room may wait for cluster resources before it is reported failed (its Service
+            # is kept, so opening it again retries it). 0 waits for ever.
+            - name: NDMSPC_ROOM_PENDING_TTL
+              value: "{{ ndmspc_room_pending_ttl }}"
+            # Whether an idle room is probed for somewhere to start, and how long that capacity
+            # snapshot is reused. This is what lets a view say "no room to start it" rather than
+            # showing an idle room whose next request will never be answered.
+            - name: NDMSPC_ROOM_WAKE_PROBE
+              value: "{{ ndmspc_room_wake_probe | bool | lower }}"
+            - name: NDMSPC_ROOM_CAPACITY_TTL
+              value: "{{ ndmspc_room_capacity_ttl }}"
             # How often the rooms list is pushed to a watcher (a view that asks for it over the
             # websocket): 0 serves no pushes, and views fall back on their own interval.
             - name: NDMSPC_ROOM_WATCH_INTERVAL
@@ -135,11 +162,20 @@ spec:
               value: "{{ ndmspc_room_admins }}"
             - name: NDMSPC_ROOM_URL_BASE
               value: "{{ ndmspc_external_url }}"
+{% if ndmspc_room_stats_enabled | bool %}
+            # Usage statistics: append-only CSV on the stats volume (the claim is rendered separately,
+            # see ndmspc-stats-pvc.yaml.j2), pruned by whole days. NDMSPC_STATS_PUBLIC lets the
+            # sign-in page read the aggregate summary anonymously; the per-user breakdown and export
+            # stay admin-only.
+            - name: NDMSPC_STATS_DIR
+              value: "{{ ndmspc_room_stats_dir }}"
+            - name: NDMSPC_STATS_RETENTION
+              value: "{{ ndmspc_room_stats_retention_days }}d"
+            - name: NDMSPC_STATS_PUBLIC
+              value: "{{ ndmspc_room_stats_public | bool | lower }}"
+{% endif %}
             - name: NDMSPC_WS
               value: "{{ ndmspc_room_router_ws | bool | lower }}"
-{% elif ndmspc_vite_api_servers | default('') | length > 0 %}
-            - name: VITE_NDMSPC_API_SERVERS
-              value: "{{ ndmspc_vite_api_servers }}"
 {% endif %}
 {% if ndmspc_room_router_enabled | bool %}
 {% if ndmspc_room_router_command is defined %}
@@ -164,6 +200,11 @@ spec:
 {% endif %}
           ports:
             - containerPort: 8080
+{% if ndmspc_room_router_enabled | bool and ndmspc_room_stats_enabled | bool %}
+          volumeMounts:
+            - name: ndmspc-stats
+              mountPath: {{ ndmspc_room_stats_dir }}
+{% endif %}
           securityContext:
             allowPrivilegeEscalation: false
             runAsNonRoot: true
@@ -173,6 +214,18 @@ spec:
                 - ALL
             seccompProfile:
               type: RuntimeDefault
+{% if ndmspc_room_router_enabled | bool and ndmspc_room_stats_enabled | bool %}
+      volumes:
+        - name: ndmspc-stats
+{% if ndmspc_room_stats_pvc_enabled | bool %}
+          persistentVolumeClaim:
+            claimName: {{ ndmspc_room_stats_pvc }}
+{% else %}
+          # No default StorageClass (or no durable one): keep the router running with the history
+          # for this pod's lifetime rather than leaving the revision Pending on an unbound PVC.
+          emptyDir: {}
+{% endif %}
+{% endif %}
 ---
 apiVersion: networking.internal.knative.dev/v1alpha1
 kind: ClusterDomainClaim

@@ -45,3 +45,16 @@
         {{ kubectl_binary }} delete -f {{ ndmspc_manifest_path }}
       changed_when: true
       failed_when: false
+
+    - name: "Print the kept ndmspc usage statistics volume"
+      # The claim is deliberately not part of ndmspc_manifest_path: the history on it is the point of
+      # the volume, so a clean leaves it for the next install. Dropping the history is explicit.
+      ansible.builtin.debug:
+        msg: >-
+          The usage history was kept on the PVC {{ ndmspc_room_stats_pvc }}. Delete it to drop the
+          history: 'kubectl delete pvc {{ ndmspc_room_stats_pvc }} -n default'
+          {%- if ndmspc_room_stats_storage_class | default('') | length > 0 %} (its class {{ ndmspc_room_stats_storage_class }} releases the backend volume with it){%- endif %}.
+      when:
+        - ndmspc_room_router_enabled | bool
+        - ndmspc_room_stats_enabled | bool
+        - ndmspc_room_stats_pvc_enabled | bool

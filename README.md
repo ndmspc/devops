@@ -226,9 +226,14 @@ values**, so a change reaches an existing room only when it is re-created or upg
 | `ndmspc_room_max_connections` | `100` | not a timeout: concurrent requests one room pod accepts | a bigger room holds more members |
 
 The router's own knobs (`http/room/NRoomRouter.h` in ndmspc) — `NDMSPC_ROOM_READY_TIMEOUT` (45s, how
-long it waits for a room's first revision), `NDMSPC_ROOM_IDLE_TTL` and `NDMSPC_ROOM_WATCH_INTERVAL`
-above, `NDMSPC_ROOM_MAX_PREPARING` (4 rooms created at once), `NDMSPC_ROOM_WAIT` (the default for
-`room/open`'s `wait`).
+long it waits for a room's first revision; a room still unschedulable when it runs out stays `pending`
+rather than being deleted), `NDMSPC_ROOM_IDLE_TTL` and `NDMSPC_ROOM_WATCH_INTERVAL` above,
+`NDMSPC_ROOM_MAX_PREPARING` (4 rooms being created **or waiting for resources** at once, the
+backpressure), `NDMSPC_ROOM_PENDING_TTL` (30m before a wait nobody could satisfy is reported `failed`,
+its Service kept; `0` waits for ever), `NDMSPC_ROOM_WAKE_PROBE` / `NDMSPC_ROOM_CAPACITY_TTL` (whether
+an idle room is probed for somewhere to start, and how long that capacity snapshot is reused), and
+`NDMSPC_ROOM_WAIT` (the default for `room/open`'s `wait`). The devops knobs above render all of them
+into the router's environment.
 
 The room server (`ndmspc-server`, `http/README.md` in ndmspc):
 
@@ -248,7 +253,7 @@ what the user sees:
 | `DEFAULT_REQUEST_TIMEOUT_MS` | `1h` | an action's reply (per request, or the room's `timeoutMs` prop); an action may declare its own, `0` meaning no limit, and Cancel ends the wait |
 | reconnect delay | `1s` → `30s` | between attempts after a lost socket (doubles, resets on open) |
 | `OVERLAY_DELAY_MS` | `300ms` | before the blocking "please wait" overlay appears |
-| room-list poll (`DEFAULT_REFRESH_SECONDS`) | `5s` | fallback refresh when the router's watch socket is not carrying the list |
+| room-list poll (`DEFAULT_REFRESH_SECONDS`) | `2s` | fallback refresh when the router's watch socket is not carrying the list |
 | token refresh loop | every `60s`, refreshing under `60s` of validity | sign-in only; a refresh re-authenticates on the live socket and never drops it |
 | keycloak init / login / probe | `3s` / `8s` / `3s` | the sign-in phase |
 | OIDC token request | `15s` | calls to the token endpoint |
@@ -320,7 +325,8 @@ the LANDB/DNS gate and ends on a Ready `letsencrypt-staging` certificate,
 `-e prod=true` for production; it does **not** deploy the workloads), `install`
 (the workloads — ndmspc, keycloak, slurm, ... — and the platform, but it never
 touches the certificate), `apply` (lightweight in-place convergence), `clean`
-(remove what the role created), `verify` (check the deployed resources exist).
+(remove what the role created — the ndmspc usage-history PVC is deliberately
+kept, see `roles/ndmspc`), `verify` (check the deployed resources exist).
 
 ## Verify a deployment
 

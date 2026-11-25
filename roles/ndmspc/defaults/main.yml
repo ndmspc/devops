@@ -8,6 +8,9 @@ ndmspc_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-ngnt.yaml"
 # router Service starts, and the skeleton is read by the router at runtime.
 ndmspc_room_rbac_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-room-rbac.yaml"
 ndmspc_room_skeleton_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-room-skeleton.yaml"
+# The stats volume is rendered on its own (not into ndmspc-ngnt.yaml) so `--tags clean`, which deletes
+# that manifest, leaves the usage history alone.
+ndmspc_room_stats_pvc_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-stats-pvc.yaml"
 # Container image. The image's built-in entrypoint already runs the server
 # (ndmspc-server), so no command/args are set unless overridden below.
 # It follows ndmspc_version when a deployment pins one - the Slurm worker image is
@@ -15,11 +18,11 @@ ndmspc_room_skeleton_manifest_path: "{{ ndmspc_cluster_dir }}/ndmspc-room-skelet
 # images move together; 'next' otherwise.
 ndmspc_image: "registry.gitlab.com/ndmspc/ndmspc/base:{{ ndmspc_version | default('next') }}"
 # The image tags a room may be rolled onto: rendered into the room skeleton as its `imageTags`, and
-# offered by the room view's Update dialog (room/upgrade). The deployment's own tag (ndmspc_version)
-# is always offered on top of these, so an upgrade to the current release needs no entry here. List
-# older tags to make them revert targets, e.g. ["v1.4.0", "v1.3.2"]. A room is created on the skeleton
-# image and keeps it until it is upgraded explicitly - a new release alone does not move existing
-# rooms (see ndmspc_room_auto_update).
+# offered by the room view's Update dialog (room/upgrade). This list is the whole version history: the
+# deployment's own tag (ndmspc_version) is offered first, and the router adds nothing from Knative
+# revisions, so a tag is a revert target only when it appears here - list older ones explicitly, e.g.
+# ["v1.4.0", "v1.3.2"]. A room is created on the skeleton image and keeps it until it is upgraded
+# explicitly - a new release alone does not move existing rooms (see ndmspc_room_auto_update).
 ndmspc_room_image_tags: ["{{ ndmspc_version | default('next') }}"]
 ndmspc_log_level: "DEBUG"
 # The pod profiles a room can be created with, written into the room skeleton as its `profiles` and
@@ -53,11 +56,6 @@ ndmspc_room_profiles:
 # Which profile a room gets when nobody picks one. Must name one of the profiles above: a skeleton
 # that offers profiles with no default is refused by the router ("no defaultProfile to fall back on").
 ndmspc_room_profile_default: "small"
-# VITE_NDMSPC_API_SERVERS injected into the entry container: the | separated
-# server list the ngnt web frontend offers. "Prod" points at this deployment's
-# own external URL (/api path included — the app uses it as-is); "Devel" is the
-# frontend's local default. Override per environment with -e if needed.
-ndmspc_vite_api_servers: "Prod|{{ ndmspc_external_url }}/api,Devel|http://localhost:8080/api"
 # VITE_* settings this deployment gives the page at runtime, as name -> value:
 #
 #   ndmspc_vite_env:
@@ -88,6 +86,11 @@ ndmspc_memory_critical: "90"
 # page settings, so they are read by the room itself.
 ndmspc_room_max_file_size: "1Gi"
 ndmspc_room_max_storage: "4Gi"
+# Whether a stored file may be named by URL (NDMSPC_FILE_URL): the room serves it on GET /api/file
+# (token-gated, with HTTP ranges), and its exported macro and dialog previews name the file that way,
+# so the macro can be run from a laptop. On by default; off leaves every name a path and refuses the
+# endpoint. The local currentdir/ shortcut is removed either way.
+ndmspc_file_url: true
 # Whether a room publishes the list of the actions it is running (NDMSPC_BUSY_BROADCAST), so a viewer
 # that did not start a job sees the wait dialog naming it - what is running and since when - rather than
 # only a "working" chip. On by default; off costs nothing and leaves the chip.
@@ -167,8 +170,8 @@ ndmspc_room_router_name: "ndmspc-router"
 # the room router). A router serves the room actions only and loads NO macro - the
 # image CMD's -m list is ignored, and the server's own base actions (health,
 # state) are built in rather than loaded. No command/args override is needed — and if you
-# ever add one, set BOTH: the image's ENTRYPOINT is tini, so overriding args
-# WITHOUT a command makes tini try to exec the first arg (e.g. "-m") and the
+# ever add one, set BOTH: the image's ENTRYPOINT is a container init (catatonit), so overriding args
+# WITHOUT a command makes it try to exec the first arg (e.g. "-m") and the
 # container dies ("exec -m failed").
 # ndmspc_room_router_command: ["/bin/bash", "-c"]
 # ndmspc_room_router_args: ["ndmspc-server --rooms true --html /usr/share/ndmspc/ndmspc-ui"]
@@ -199,6 +202,33 @@ ndmspc_room_param: "room"
 # that somebody merely stepped away from, and still retires what nobody comes back to. Lower it to
 # watch the sweep while testing (-e ndmspc_room_idle_ttl=1m).
 ndmspc_room_idle_ttl: "24h"
+# How long the router waits for a room to become Ready before it stops waiting (NDMSPC_ROOM_READY_TIMEOUT).
+# A room the scheduler refuses is reported `pending` within that window, not failed - and a room still
+# unschedulable when the wait runs out stays pending too (its Service is kept, because it is the object
+# the cluster has to place a pod for). This only decides how long a blocking `room/open` waits: raise it
+# for an image whose first pull is slower than that.
+ndmspc_room_ready_timeout: "45s"
+# How many rooms may be created, or wait for cluster resources, at the same time
+# (NDMSPC_ROOM_MAX_PREPARING). Each one costs cluster reads on every list/status while it waits, so this
+# is the backpressure that keeps a full cluster from accumulating room Services without bound: a create
+# beyond it is refused with code `no_capacity`. 0 = no limit.
+ndmspc_room_max_preparing: 4
+# How long a room may wait for cluster resources before the router reports it `failed` instead of
+# `pending` (NDMSPC_ROOM_PENDING_TTL). The room's Service is kept, so opening it again retries the same
+# room; the idle TTL later removes it if nobody does. 0 = wait for ever (the unbounded behaviour).
+ndmspc_room_pending_ttl: "30m"
+# Whether the router probes an idle room for somewhere to start it (NDMSPC_ROOM_WAKE_PROBE). This is what
+# lets a view say "the cluster has no room to start this room" before a socket waits on a pod that cannot
+# be placed, instead of leaving "it may have been deleted" as the only explanation. It reads nodes and
+# pods cluster-wide (the router's ClusterRole), so turning it off only costs that diagnosis.
+ndmspc_room_wake_probe: true
+# How long that capacity snapshot is reused (NDMSPC_ROOM_CAPACITY_TTL). 15s keeps a list full of idle
+# rooms from re-reading every node and pod on each poll, while still noticing capacity that frees.
+# `room/capacity` itself always reads the cluster fresh.
+ndmspc_room_capacity_ttl: "15s"
+# Whether `--tags verify` fails when a room the cluster cannot place is found. Off by default: a
+# deployment whose rooms are waiting is reported (with the scheduler's message), not failed.
+ndmspc_verify_rooms_require_ready: false
 # How often the router pushes the rooms list to a watcher (NDMSPC_ROOM_WATCH_INTERVAL). A rooms view
 # opens the router's websocket and asks for the list over it; the router then pushes the list whenever
 # it changed for that watcher. 0 turns watching off. Off by default, so a deployment opts in: a tick
@@ -219,6 +249,32 @@ ndmspc_room_auto_update: false
 # asserts), so with no authentication configured this filters what people see rather than what
 # they may have.
 ndmspc_room_admins: ""
+# --- Usage statistics (room router) ------------------------------------------
+# The router records room and UI usage as append-only CSV events (rooms-YYYY-MM-DD.csv,
+# users-YYYY-MM-DD.csv) in NDMSPC_STATS_DIR, and serves the aggregates at
+# /api/ndmspc/stats/summary. The directory is a PVC so the history survives a router restart; the
+# router runs one replica, so one writer is assumed. Retention prunes whole days.
+ndmspc_room_stats_enabled: true
+ndmspc_room_stats_dir: "/var/lib/ndmspc/stats"
+# How many days of CSV files are kept (NDMSPC_STATS_RETENTION).
+ndmspc_room_stats_retention_days: 90
+# Serve the aggregate summary without authentication, for the usage strip above the sign-in card
+# (NDMSPC_STATS_PUBLIC). It carries counts, durations and version distributions - never a user name;
+# the per-user breakdown and the CSV export stay restricted to ndmspc_room_admins.
+ndmspc_room_stats_public: true
+# The PVC the history lives on, and its size. A cluster with a default StorageClass needs nothing
+# here; one without (CERN) names the class - block storage is provisioned by cinder.csi.openstack.org
+# and offered as cinder-<volume type> (Retain) / cinder-<volume type>-delete (Delete), so
+# "cinder-standard-delete" is a typical value and the type must have OpenStack quota. The claim is
+# ReadWriteOnce (one writer: the router runs one replica, never scale it out) and is left alone by
+# --tags clean, so the history survives a clean+install; deleting the claim is what drops it. The
+# size can be raised in place (allowVolumeExpansion), never lowered. A cluster with no durable
+# storage at all sets ndmspc_room_stats_pvc_enabled=false: the router then mounts an emptyDir, and
+# usage works only for that pod's lifetime.
+ndmspc_room_stats_pvc: "ndmspc-router-stats"
+ndmspc_room_stats_pvc_enabled: true
+ndmspc_room_stats_size: "1Gi"
+ndmspc_room_stats_storage_class: ""
 # --- Room backup / restore (file-based) -------------------------------------
 # The router's room/backup exports every room it tracks plus its session (which file was
 # open, its navigator and its drill-down - no ROOT data) as one JSON document, and
@@ -301,8 +357,8 @@ ndmspc_tools: []
 # toolSlurm.C is NOT in the image's default macro list. This role loads it (for
 # the entry server and for every room) only when the play runs with
 # with_slurm=true, by repeating the image's own CMD with the macro appended:
-# the image ENTRYPOINT is tini, so overriding args without command would make
-# tini exec "-m". The macro talks to slurmrestd over HTTP and identifies itself
+# the image ENTRYPOINT is a container init (catatonit), so overriding args without command would make
+# it exec "-m". The macro talks to slurmrestd over HTTP and identifies itself
 # as the SlurmUser account with a JWT (below), so it needs neither /etc/slurm nor
 # any Slurm client. An explicit ndmspc_command/ndmspc_args override wins and the
 # role adds nothing.

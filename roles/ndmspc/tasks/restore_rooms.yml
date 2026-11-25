@@ -84,8 +84,13 @@
 
     - name: "Fail when a room could not be restored"
       ansible.builtin.fail:
-        msg: >
+        msg: |
           {{ ndmspc_rooms_restore_reply.payload.failed | length }} room(s) did not come back:
-          {{ ndmspc_rooms_restore_reply.payload.failed }}. Inspect with
-          'kubectl get ksvc,httproute -n default -l ndmspc.io/room'.
+          {% for failure in ndmspc_rooms_restore_reply.payload.failed %}
+          - {{ failure.room }}: {{ failure.error | default('no reason reported') }}{% if failure.code is defined %} (code={{ failure.code }}){% endif %}
+          {% endfor %}
+          A room reported with code=no_capacity is waiting for cluster resources, not broken: the cluster
+          has no room for its pod, its Service is kept, and it comes back on its own once capacity frees
+          (the router finishes it on the next room/list). Free capacity, or choose a smaller profile.
+          Inspect with 'kubectl get ksvc,httproute -n default -l ndmspc.io/room'.
       when: (ndmspc_rooms_restore_reply.payload.failed | default([]) | length) > 0

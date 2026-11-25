@@ -1,0 +1,22 @@
+# The router's usage history: append-only CSV files, one per day per family, written by uid 1000
+# into NDMSPC_STATS_DIR. A PVC because the router pod is recreated by every deploy (and may be
+# evicted); the history is the point. Rendered on its own so `--tags clean` never deletes it:
+# dropping the history is an explicit `kubectl delete pvc`.
+#
+# ReadWriteOnce: the router runs one replica and is the only writer, so raise
+# ndmspc_room_stats_size (never lower it - the volume expands in place) when the CSVs outgrow it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ ndmspc_room_stats_pvc }}
+  namespace: default
+spec:
+  accessModes:
+    - ReadWriteOnce
+{% if ndmspc_room_stats_storage_class | default('') | length > 0 %}
+  # Named because the cluster has no default class (CERN: a cinder-<volume type>-delete class).
+  storageClassName: {{ ndmspc_room_stats_storage_class }}
+{% endif %}
+  resources:
+    requests:
+      storage: {{ ndmspc_room_stats_size }}

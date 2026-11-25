@@ -1,0 +1,15 @@
+---
+# The room router's usage history lives on a PVC (see "Usage statistics" in the role README), and
+# its pod needs fsGroup so uid 1000 can write it. Knative disables both by default, so enable the
+# three feature flags that cover them. They are cluster-wide, harmless when nothing uses them, and
+# cannot safely be turned back off while a Service still carries the fields.
+- name: "Enable Knative persistent-volume and pod securityContext support"
+  ansible.builtin.command: >
+    {{ kubectl_binary }} -n knative-serving patch configmap config-features --type merge
+    -p '{"data":{
+          "kubernetes.podspec-persistent-volume-claim":"enabled",
+          "kubernetes.podspec-persistent-volume-write":"enabled",
+          "kubernetes.podspec-securitycontext":"enabled"
+        }}'
+  register: ndmspc_knative_stats_features_result
+  changed_when: "'patched' in ndmspc_knative_stats_features_result.stdout"
